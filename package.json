@@ -1,0 +1,27 @@
+{
+  "name": "babylon-3d-game",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Persistent autonomous AI 3D town powered by Babylon.js, TypeScript, Vite, and a cognitive Node.js brain",
+  "scripts": {
+    "dev": "vite",
+    "server": "node server/index.mjs",
+    "build": "tsc --noEmit && vite build",
+    "start": "node server/index.mjs",
+    "start:public": "node server/index.mjs --public",
+    "deploy": "npm run build && node server/index.mjs",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@babylonjs/core": "^9.38.1",
+    "@babylonjs/gui": "^9.38.1",
+    "@babylonjs/loaders": "^9.38.1",
+    "@babylonjs/materials": "^9.38.1"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}

@@ -1,0 +1,970 @@
+import {
+  Color3,
+  Mesh,
+  MeshBuilder,
+  PBRMaterial,
+  PointLight,
+  Scene,
+  ShadowGenerator,
+  StandardMaterial,
+  TransformNode,
+  Vector3,
+} from "@babylonjs/core";
+
+export type LandmarkId = "plaza" | "workshop" | "shop" | "shrine" | "pond" | "museum";
+
+export interface TownLandmark {
+  id: LandmarkId;
+  label: string;
+  standPosition: Vector3;
+  lookAt: Vector3;
+}
+
+export interface FireflyMote {
+  mesh: Mesh;
+  origin: Vector3;
+  speed: number;
+  phase: number;
+  radius: number;
+}
+
+export interface BuiltTown {
+  root: TransformNode;
+  landmarks: Record<LandmarkId, TownLandmark>;
+  animatedMeshes: {
+    shrineCrystal: Mesh;
+    shrineHalo: Mesh;
+    shopArtifacts: Mesh[];
+    pondRipples: Mesh[];
+    plazaCore: Mesh;
+    fireflies: FireflyMote[];
+  };
+}
+
+function makePbr(
+  scene: Scene,
+  name: string,
+  albedo: Color3,
+  roughness = 0.78,
+  metallic = 0.06,
+  emissive?: Color3
+): PBRMaterial {
+  const mat = new PBRMaterial(name, scene);
+  mat.albedoColor = albedo;
+  mat.roughness = roughness;
+  mat.metallic = metallic;
+  if (emissive) {
+    mat.emissiveColor = emissive;
+  }
+  return mat;
+}
+
+export type InteractiveTarget = LandmarkId | "companion" | "pet";
+
+export interface InteractiveMetadata {
+  interactive: InteractiveTarget;
+  hint: string;
+}
+
+function tagInteractive(
+  node: TransformNode | Mesh,
+  interactive: InteractiveTarget,
+  hint: string
+): void {
+  const meta: InteractiveMetadata = { interactive, hint };
+  if (node instanceof Mesh) {
+    node.metadata = meta;
+  }
+  for (const mesh of node.getChildMeshes()) {
+    mesh.metadata = meta;
+  }
+}
+
+function addCobblePath(
+  scene: Scene,
+  parent: TransformNode,
+  mat: PBRMaterial,
+  from: Vector3,
+  to: Vector3,
+  stoneCount: number
+): void {
+  for (let i = 1; i < stoneCount; i++) {
+    const t = i / stoneCount;
+    const x = from.x + (to.x - from.x) * t + Math.sin(i * 2.1) * 0.25;
+    const z = from.z + (to.z - from.z) * t + Math.cos(i * 1.7) * 0.22;
+    const stone = MeshBuilder.CreateCylinder(
+      `pathStone_${parent.name}_${i}_${Math.round(from.x)}`,
+      {
+        diameterTop: 0.95 + (i % 3) * 0.16,
+        diameterBottom: 1.08 + (i % 3) * 0.16,
+        height: 0.07,
+        tessellation: 7,
+      },
+      scene
+    );
+    stone.position = new Vector3(x, 0.035, z);
+    stone.rotation.y = i * 0.9;
+    stone.material = mat;
+    stone.receiveShadows = true;
+    stone.parent = parent;
+  }
+}
+
+function addLanternPost(
+  scene: Scene,
+  parent: TransformNode,
+  shadows: ShadowGenerator,
+  metalMat: PBRMaterial,
+  glowMat: PBRMaterial,
+  pos: Vector3,
+  index: number,
+  addLight = false
+): void {
+  const lampRoot = new TransformNode(`lamp_${index}`, scene);
+  lampRoot.position = pos;
+  lampRoot.parent = parent;
+
+  const base = MeshBuilder.CreateCylinder(
+    `lampBase_${index}`,
+    { diameterTop: 0.24, diameterBottom: 0.36, height: 0.35, tessellation: 8 },
+    scene
+  );
+  base.position = new Vector3(0, 0.175, 0);
+  base.material = metalMat;
+  shadows.addShadowCaster(base);
+  base.parent = lampRoot;
+
+  const pole = MeshBuilder.CreateCylinder(
+    `lampPole_${index}`,
+    { diameter: 0.11, height: 3.1, tessellation: 8 },
+    scene
+  );
+  pole.position = new Vector3(0, 1.85, 0);
+  pole.material = metalMat;
+  shadows.addShadowCaster(pole);
+  pole.parent = lampRoot;
+
+  const arm = MeshBuilder.CreateBox(
+    `lampArm_${index}`,
+    { width: 0.65, height: 0.08, depth: 0.08 },
+    scene
+  );
+  arm.position = new Vector3(0.28, 3.35, 0);
+  arm.material = metalMat;
+  arm.parent = lampRoot;
+
+  const cap = MeshBuilder.CreateCylinder(
+    `lampCap_${index}`,
+    { diameterTop: 0.1, diameterBottom: 0.44, height: 0.22, tessellation: 6 },
+    scene
+  );
+  cap.position = new Vector3(0.54, 3.24, 0);
+  cap.material = metalMat;
+  cap.parent = lampRoot;
+
+  const lantern = MeshBuilder.CreateCylinder(
+    `lampLantern_${index}`,
+    { diameterTop: 0.28, diameterBottom: 0.2, height: 0.34, tessellation: 6 },
+    scene
+  );
+  lantern.position = new Vector3(0.54, 2.98, 0);
+  lantern.material = glowMat;
+  lantern.parent = lampRoot;
+
+  if (addLight) {
+    const light = new PointLight(
+      `lampLight_${index}`,
+      new Vector3(pos.x + 0.54, 2.85, pos.z),
+      scene
+    );
+    light.diffuse = new Color3(1.0, 0.78, 0.45);
+    light.intensity = 2.6;
+    light.range = 10;
+  }
+}
+
+function addBench(
+  scene: Scene,
+  parent: TransformNode,
+  shadows: ShadowGenerator,
+  woodMat: PBRMaterial,
+  metalMat: PBRMaterial,
+  pos: Vector3,
+  yaw: number,
+  name: string
+): void {
+  const bench = new TransformNode(name, scene);
+  bench.position = pos;
+  bench.rotation.y = yaw;
+  bench.parent = parent;
+
+  const seat = MeshBuilder.CreateBox(
+    `${name}_seat`,
+    { width: 1.9, height: 0.1, depth: 0.58 },
+    scene
+  );
+  seat.position = new Vector3(0, 0.46, 0);
+  seat.material = woodMat;
+  shadows.addShadowCaster(seat);
+  seat.parent = bench;
+
+  const back = MeshBuilder.CreateBox(
+    `${name}_back`,
+    { width: 1.9, height: 0.42, depth: 0.08 },
+    scene
+  );
+  back.position = new Vector3(0, 0.76, -0.24);
+  back.rotation.x = -0.14;
+  back.material = woodMat;
+  shadows.addShadowCaster(back);
+  back.parent = bench;
+
+  for (const x of [-0.75, 0.75]) {
+    const leg = MeshBuilder.CreateBox(
+      `${name}_leg_${x}`,
+      { width: 0.1, height: 0.46, depth: 0.5 },
+      scene
+    );
+    leg.position = new Vector3(x, 0.23, 0);
+    leg.material = metalMat;
+    shadows.addShadowCaster(leg);
+    leg.parent = bench;
+  }
+}
+
+/**
+ * Builds a rich, atmospheric 3D miniature town with cobblestone paths,
+ * detailed landmarks, warm lanterns, pond pier, and ambient fireflies.
+ */
+export function buildPreviewTown(
+  scene: Scene,
+  shadows: ShadowGenerator
+): BuiltTown {
+  const root = new TransformNode("townRoot", scene);
+
+  // Materials palette
+  const meadowMat = makePbr(scene, "meadowMat", new Color3(0.08, 0.14, 0.11), 0.94, 0.02);
+  const meadowTrimMat = makePbr(scene, "meadowTrimMat", new Color3(0.11, 0.18, 0.14), 0.92, 0.02);
+  const stoneMat = makePbr(scene, "stoneMat", new Color3(0.24, 0.27, 0.33), 0.86, 0.06);
+  const cobbleMat = makePbr(scene, "cobbleMat", new Color3(0.3, 0.33, 0.39), 0.88, 0.04);
+  const darkIronMat = makePbr(scene, "darkIronMat", new Color3(0.12, 0.14, 0.18), 0.48, 0.65);
+  const woodMat = makePbr(scene, "woodMat", new Color3(0.38, 0.24, 0.15), 0.82, 0.04);
+  const lightWoodMat = makePbr(scene, "lightWoodMat", new Color3(0.56, 0.38, 0.24), 0.78, 0.04);
+  const creamWallMat = makePbr(scene, "creamWallMat", new Color3(0.76, 0.72, 0.66), 0.85, 0.03);
+  const terracottaMat = makePbr(scene, "terracottaMat", new Color3(0.72, 0.32, 0.24), 0.72, 0.05);
+  const tealCanvasMat = makePbr(scene, "tealCanvasMat", new Color3(0.18, 0.58, 0.54), 0.75, 0.04);
+  const creamCanvasMat = makePbr(scene, "creamCanvasMat", new Color3(0.88, 0.84, 0.74), 0.75, 0.03);
+
+  const warmLanternMat = makePbr(
+    scene,
+    "warmLanternMat",
+    new Color3(1.0, 0.82, 0.48),
+    0.2,
+    0,
+    new Color3(1.0, 0.68, 0.24)
+  );
+  const cyanScreenMat = makePbr(
+    scene,
+    "cyanScreenMat",
+    new Color3(0.32, 0.9, 1.0),
+    0.15,
+    0.1,
+    new Color3(0.16, 0.68, 0.92)
+  );
+  const violetGlowMat = makePbr(
+    scene,
+    "violetGlowMat",
+    new Color3(0.74, 0.56, 1.0),
+    0.15,
+    0.25,
+    new Color3(0.54, 0.32, 0.96)
+  );
+
+  // Island terrain base
+  const ground = MeshBuilder.CreateGround(
+    "townGround",
+    { width: 64, height: 64, subdivisions: 2 },
+    scene
+  );
+  ground.material = meadowMat;
+  ground.receiveShadows = true;
+  ground.parent = root;
+
+  const townPlateau = MeshBuilder.CreateCylinder(
+    "townPlateau",
+    { diameter: 34, height: 0.14, tessellation: 48 },
+    scene
+  );
+  townPlateau.position = new Vector3(0, -0.02, 0);
+  townPlateau.material = meadowTrimMat;
+  townPlateau.receiveShadows = true;
+  townPlateau.parent = root;
+
+  // Cobblestone walkways connecting plaza to all landmarks
+  addCobblePath(scene, root, cobbleMat, new Vector3(0, 0, 0), new Vector3(-5.2, 0, -3.2), 7);
+  addCobblePath(scene, root, cobbleMat, new Vector3(0, 0, 0), new Vector3(5.4, 0, -2.8), 7);
+  addCobblePath(scene, root, cobbleMat, new Vector3(0, 0, 0), new Vector3(0, 0, 6.2), 7);
+  addCobblePath(scene, root, cobbleMat, new Vector3(0, 0, 0), new Vector3(-4.8, 0, 4.6), 7);
+  addCobblePath(scene, root, cobbleMat, new Vector3(0, 0, 0), new Vector3(5.2, 0, 3.9), 7);
+
+  // Central Plaza with stone compass trim and central luminous monument
+  const plazaBase = MeshBuilder.CreateCylinder(
+    "plazaBase",
+    { diameter: 8.6, height: 0.12, tessellation: 36 },
+    scene
+  );
+  plazaBase.position = new Vector3(0, 0.06, 0);
+  plazaBase.material = stoneMat;
+  plazaBase.receiveShadows = true;
+  plazaBase.parent = root;
+
+  const plazaInner = MeshBuilder.CreateCylinder(
+    "plazaInner",
+    { diameter: 6.2, height: 0.14, tessellation: 36 },
+    scene
+  );
+  plazaInner.position = new Vector3(0, 0.075, 0);
+  plazaInner.material = cobbleMat;
+  plazaInner.receiveShadows = true;
+  plazaInner.parent = root;
+
+  const monumentBase = MeshBuilder.CreateCylinder(
+    "monumentBase",
+    { diameterTop: 1.35, diameterBottom: 1.75, height: 0.45, tessellation: 8 },
+    scene
+  );
+  monumentBase.position = new Vector3(0, 0.34, 0);
+  monumentBase.material = stoneMat;
+  shadows.addShadowCaster(monumentBase);
+  monumentBase.parent = root;
+
+  const plazaCore = MeshBuilder.CreatePolyhedron(
+    "plazaCore",
+    { type: 1, size: 0.34 },
+    scene
+  );
+  plazaCore.position = new Vector3(0, 1.05, 0);
+  plazaCore.material = cyanScreenMat;
+  shadows.addShadowCaster(plazaCore);
+  plazaCore.parent = root;
+
+  addBench(scene, root, shadows, lightWoodMat, darkIronMat, new Vector3(-2.8, 0.12, 1.7), Math.PI * 0.72, "plazaBenchA");
+  addBench(scene, root, shadows, lightWoodMat, darkIronMat, new Vector3(2.8, 0.12, 1.7), -Math.PI * 0.72, "plazaBenchB");
+
+  // 1. Cozy Timber & Stone Workshop (top-left)
+  const workshopRoot = new TransformNode("workshop", scene);
+  workshopRoot.position = new Vector3(-7.8, 0, -6.2);
+  workshopRoot.rotation.y = Math.PI * 0.2;
+  workshopRoot.parent = root;
+
+  const cabinDeck = MeshBuilder.CreateBox(
+    "cabinDeck",
+    { width: 5.2, height: 0.22, depth: 4.8 },
+    scene
+  );
+  cabinDeck.position = new Vector3(0, 0.11, 0.3);
+  cabinDeck.material = stoneMat;
+  cabinDeck.receiveShadows = true;
+  shadows.addShadowCaster(cabinDeck);
+  cabinDeck.parent = workshopRoot;
+
+  const cabinBody = MeshBuilder.CreateBox(
+    "cabinBody",
+    { width: 4.3, height: 2.7, depth: 3.6 },
+    scene
+  );
+  cabinBody.position = new Vector3(0, 1.57, -0.1);
+  cabinBody.material = creamWallMat;
+  cabinBody.receiveShadows = true;
+  shadows.addShadowCaster(cabinBody);
+  cabinBody.parent = workshopRoot;
+
+  // Timber corner beams
+  for (const bx of [-2.12, 2.12]) {
+    for (const bz of [-1.86, 1.66]) {
+      const beam = MeshBuilder.CreateBox(
+        `beam_${bx}_${bz}`,
+        { width: 0.22, height: 2.75, depth: 0.22 },
+        scene
+      );
+      beam.position = new Vector3(bx, 1.57, bz);
+      beam.material = woodMat;
+      shadows.addShadowCaster(beam);
+      beam.parent = workshopRoot;
+    }
+  }
+
+  const cabinRoof = MeshBuilder.CreateCylinder(
+    "cabinRoof",
+    { diameter: 5.9, height: 4.5, tessellation: 3 },
+    scene
+  );
+  cabinRoof.rotation.z = Math.PI / 2;
+  cabinRoof.rotation.y = Math.PI / 2;
+  cabinRoof.position = new Vector3(0, 3.65, -0.1);
+  cabinRoof.scaling = new Vector3(0.76, 1, 1);
+  cabinRoof.material = terracottaMat;
+  shadows.addShadowCaster(cabinRoof);
+  cabinRoof.parent = workshopRoot;
+
+  const chimney = MeshBuilder.CreateBox(
+    "cabinChimney",
+    { width: 0.58, height: 1.6, depth: 0.58 },
+    scene
+  );
+  chimney.position = new Vector3(1.25, 4.15, -0.75);
+  chimney.material = stoneMat;
+  shadows.addShadowCaster(chimney);
+  chimney.parent = workshopRoot;
+
+  const cabinDoor = MeshBuilder.CreateBox(
+    "cabinDoor",
+    { width: 0.95, height: 1.7, depth: 0.14 },
+    scene
+  );
+  cabinDoor.position = new Vector3(-0.75, 1.07, 1.72);
+  cabinDoor.material = woodMat;
+  cabinDoor.parent = workshopRoot;
+
+  const cabinWindowFrame = MeshBuilder.CreateBox(
+    "cabinWindowFrame",
+    { width: 1.45, height: 1.05, depth: 0.12 },
+    scene
+  );
+  cabinWindowFrame.position = new Vector3(0.9, 1.65, 1.72);
+  cabinWindowFrame.material = woodMat;
+  cabinWindowFrame.parent = workshopRoot;
+
+  const cabinWindow = MeshBuilder.CreateBox(
+    "cabinWindow",
+    { width: 1.22, height: 0.84, depth: 0.16 },
+    scene
+  );
+  cabinWindow.position = new Vector3(0.9, 1.65, 1.73);
+  cabinWindow.material = warmLanternMat;
+  cabinWindow.parent = workshopRoot;
+
+  // Outdoor coding workstation on the workshop porch
+  const deskTop = MeshBuilder.CreateBox(
+    "deskTop",
+    { width: 1.5, height: 0.1, depth: 0.72 },
+    scene
+  );
+  deskTop.position = new Vector3(1.2, 0.85, 2.35);
+  deskTop.material = lightWoodMat;
+  shadows.addShadowCaster(deskTop);
+  deskTop.parent = workshopRoot;
+
+  const monitor = MeshBuilder.CreateBox(
+    "deskMonitor",
+    { width: 0.95, height: 0.6, depth: 0.06 },
+    scene
+  );
+  monitor.position = new Vector3(1.2, 1.32, 2.24);
+  monitor.rotation.x = -0.15;
+  monitor.material = cyanScreenMat;
+  monitor.parent = workshopRoot;
+
+  const workshopLight = new PointLight(
+    "workshopLight",
+    new Vector3(-6.2, 2.4, -3.7),
+    scene
+  );
+  workshopLight.diffuse = new Color3(1, 0.74, 0.42);
+  workshopLight.intensity = 4.2;
+  workshopLight.range = 14;
+
+  // 2. Market Creator Shop Stall (top-right)
+  const shopRoot = new TransformNode("shop", scene);
+  shopRoot.position = new Vector3(7.9, 0, -5.2);
+  shopRoot.rotation.y = -Math.PI * 0.24;
+  shopRoot.parent = root;
+
+  const shopDeck = MeshBuilder.CreateBox(
+    "shopDeck",
+    { width: 4.8, height: 0.18, depth: 3.4 },
+    scene
+  );
+  shopDeck.position = new Vector3(0, 0.09, 0);
+  shopDeck.material = stoneMat;
+  shopDeck.receiveShadows = true;
+  shopDeck.parent = shopRoot;
+
+  const counter = MeshBuilder.CreateBox(
+    "shopCounter",
+    { width: 3.9, height: 1.02, depth: 1.2 },
+    scene
+  );
+  counter.position = new Vector3(0, 0.69, 0.45);
+  counter.material = woodMat;
+  counter.receiveShadows = true;
+  shadows.addShadowCaster(counter);
+  counter.parent = shopRoot;
+
+  const counterTop = MeshBuilder.CreateBox(
+    "shopCounterTop",
+    { width: 4.1, height: 0.12, depth: 1.38 },
+    scene
+  );
+  counterTop.position = new Vector3(0, 1.24, 0.45);
+  counterTop.material = lightWoodMat;
+  shadows.addShadowCaster(counterTop);
+  counterTop.parent = shopRoot;
+
+  for (const px of [-1.85, 1.85]) {
+    for (const pz of [-0.95, 0.95]) {
+      const post = MeshBuilder.CreateCylinder(
+        `shopPost_${px}_${pz}`,
+        { diameter: 0.15, height: 2.85, tessellation: 8 },
+        scene
+      );
+      post.position = new Vector3(px, 1.6, pz);
+      post.material = woodMat;
+      shadows.addShadowCaster(post);
+      post.parent = shopRoot;
+    }
+  }
+
+  // Striped market awning slats
+  for (let i = 0; i < 7; i++) {
+    const slat = MeshBuilder.CreateBox(
+      `awningSlat_${i}`,
+      { width: 0.62, height: 0.12, depth: 2.6 },
+      scene
+    );
+    slat.position = new Vector3(-1.86 + i * 0.62, 3.02, 0.1);
+    slat.rotation.x = 0.22;
+    slat.material = i % 2 === 0 ? tealCanvasMat : creamCanvasMat;
+    shadows.addShadowCaster(slat);
+    slat.parent = shopRoot;
+  }
+
+  // Multiple floating craft artifacts on the counter
+  const shopArtifacts: Mesh[] = [];
+  const artifactColors = [
+    new Color3(1.0, 0.62, 0.24),
+    new Color3(0.32, 0.9, 1.0),
+    new Color3(0.75, 0.56, 1.0),
+  ];
+
+  [-1.1, 0, 1.1].forEach((ax, idx) => {
+    const orb = MeshBuilder.CreatePolyhedron(
+      `shopArtifact_${idx}`,
+      { type: idx % 3, size: 0.28 },
+      scene
+    );
+    orb.position = new Vector3(ax, 1.68, 0.45);
+    orb.material = makePbr(
+      scene,
+      `shopArtifactMat_${idx}`,
+      artifactColors[idx],
+      0.18,
+      0.35,
+      artifactColors[idx].scale(0.55)
+    );
+    shadows.addShadowCaster(orb);
+    orb.parent = shopRoot;
+    shopArtifacts.push(orb);
+  });
+
+  const shopLight = new PointLight(
+    "shopLight",
+    new Vector3(6.9, 2.5, -4.1),
+    scene
+  );
+  shopLight.diffuse = new Color3(0.55, 0.96, 0.88);
+  shopLight.intensity = 3.8;
+  shopLight.range = 13;
+
+  // 3. Visitor Shrine Archway & Crystal Pedestal (front-center)
+  const shrineRoot = new TransformNode("shrine", scene);
+  shrineRoot.position = new Vector3(0, 0, 8.6);
+  shrineRoot.parent = root;
+
+  const shrineStage = MeshBuilder.CreateCylinder(
+    "shrineStage",
+    { diameter: 4.8, height: 0.24, tessellation: 12 },
+    scene
+  );
+  shrineStage.position = new Vector3(0, 0.12, 0);
+  shrineStage.material = stoneMat;
+  shrineStage.receiveShadows = true;
+  shrineStage.parent = shrineRoot;
+
+  for (const side of [-1.55, 1.55]) {
+    const pillar = MeshBuilder.CreateCylinder(
+      `shrinePillar_${side}`,
+      { diameter: 0.34, height: 3.1, tessellation: 10 },
+      scene
+    );
+    pillar.position = new Vector3(side, 1.75, 0.6);
+    pillar.material = terracottaMat;
+    shadows.addShadowCaster(pillar);
+    pillar.parent = shrineRoot;
+  }
+
+  const archBeam = MeshBuilder.CreateBox(
+    "shrineBeam",
+    { width: 4.2, height: 0.28, depth: 0.44 },
+    scene
+  );
+  archBeam.position = new Vector3(0, 3.25, 0.6);
+  archBeam.material = terracottaMat;
+  shadows.addShadowCaster(archBeam);
+  archBeam.parent = shrineRoot;
+
+  const shrinePedestal = MeshBuilder.CreateCylinder(
+    "shrinePedestal",
+    { diameterTop: 1.05, diameterBottom: 1.45, height: 0.95, tessellation: 8 },
+    scene
+  );
+  shrinePedestal.position = new Vector3(0, 0.68, -0.15);
+  shrinePedestal.material = stoneMat;
+  shadows.addShadowCaster(shrinePedestal);
+  shrinePedestal.parent = shrineRoot;
+
+  const shrineCrystal = MeshBuilder.CreatePolyhedron(
+    "shrineCrystal",
+    { type: 1, size: 0.48 },
+    scene
+  );
+  shrineCrystal.position = new Vector3(0, 1.85, -0.15);
+  shrineCrystal.material = violetGlowMat;
+  shadows.addShadowCaster(shrineCrystal);
+  shrineCrystal.parent = shrineRoot;
+
+  const shrineHalo = MeshBuilder.CreateTorus(
+    "shrineHalo",
+    { diameter: 1.35, thickness: 0.045, tessellation: 32 },
+    scene
+  );
+  shrineHalo.position = new Vector3(0, 1.85, -0.15);
+  shrineHalo.material = cyanScreenMat;
+  shrineHalo.parent = shrineRoot;
+
+  const shrineLight = new PointLight(
+    "shrineLight",
+    new Vector3(0, 2.2, 8.4),
+    scene
+  );
+  shrineLight.diffuse = new Color3(0.72, 0.56, 1.0);
+  shrineLight.intensity = 4.5;
+  shrineLight.range = 14;
+
+  // 4. Quiet Pond with Wooden Pier, Lily Pads & Reeds (front-left)
+  const pondRoot = new TransformNode("pond", scene);
+  pondRoot.position = new Vector3(-7.8, 0, 5.8);
+  pondRoot.parent = root;
+
+  const waterMat = new StandardMaterial("waterMat", scene);
+  waterMat.diffuseColor = new Color3(0.08, 0.34, 0.56);
+  waterMat.emissiveColor = new Color3(0.04, 0.16, 0.28);
+  waterMat.specularColor = new Color3(0.65, 0.88, 1);
+  waterMat.alpha = 0.92;
+
+  const waterDisc = MeshBuilder.CreateDisc(
+    "waterDisc",
+    { radius: 3.1, tessellation: 36 },
+    scene
+  );
+  waterDisc.rotation.x = Math.PI / 2;
+  waterDisc.position = new Vector3(0, 0.05, 0);
+  waterDisc.material = waterMat;
+  waterDisc.parent = pondRoot;
+
+  // Ring of natural stones around the pond
+  for (let i = 0; i < 18; i++) {
+    const a = (i / 18) * Math.PI * 2;
+    const boulder = MeshBuilder.CreateSphere(
+      `pondRock_${i}`,
+      { diameterX: 0.85 + (i % 3) * 0.25, diameterY: 0.45, diameterZ: 0.75, segments: 6 },
+      scene
+    );
+    boulder.position = new Vector3(Math.cos(a) * 3.15, 0.15, Math.sin(a) * 3.15);
+    boulder.rotation.y = a;
+    boulder.material = stoneMat;
+    shadows.addShadowCaster(boulder);
+    boulder.parent = pondRoot;
+  }
+
+  // Wooden pier extending to the pond edge
+  for (let p = 0; p < 4; p++) {
+    const plank = MeshBuilder.CreateBox(
+      `pierPlank_${p}`,
+      { width: 0.42, height: 0.1, depth: 1.45 },
+      scene
+    );
+    plank.position = new Vector3(2.9 - p * 0.5, 0.22, -0.7);
+    plank.rotation.y = -0.25;
+    plank.material = lightWoodMat;
+    shadows.addShadowCaster(plank);
+    plank.parent = pondRoot;
+  }
+
+  // Lily pads
+  const lilyMat = makePbr(scene, "lilyMat", new Color3(0.18, 0.48, 0.3), 0.75, 0.03);
+  for (const [lx, lz] of [
+    [-0.9, 0.8],
+    [-1.4, -0.7],
+    [0.5, 1.3],
+  ]) {
+    const pad = MeshBuilder.CreateCylinder(
+      `lilyPad_${lx}_${lz}`,
+      { diameter: 0.65, height: 0.03, tessellation: 14 },
+      scene
+    );
+    pad.position = new Vector3(lx, 0.07, lz);
+    pad.material = lilyMat;
+    pad.parent = pondRoot;
+  }
+
+  const pondRipples: Mesh[] = [];
+  for (let r = 0; r < 2; r++) {
+    const ripple = MeshBuilder.CreateTorus(
+      `pondRipple_${r}`,
+      { diameter: 1.5, thickness: 0.035, tessellation: 28 },
+      scene
+    );
+    ripple.position = new Vector3(0, 0.07, 0);
+    ripple.material = cyanScreenMat;
+    ripple.parent = pondRoot;
+    pondRipples.push(ripple);
+  }
+
+  addBench(scene, root, shadows, lightWoodMat, darkIronMat, new Vector3(-4.5, 0, 7.6), -Math.PI * 0.68, "pondBench");
+
+  // 5. Town Museum & Exhibition Hall (front-right, inspired by Pino's changing Museum)
+  const museumRoot = new TransformNode("museum", scene);
+  museumRoot.position = new Vector3(8.2, 0, 5.6);
+  museumRoot.rotation.y = -Math.PI * 0.72;
+  museumRoot.parent = root;
+
+  const museumPlinth = MeshBuilder.CreateBox(
+    "museumPlinth",
+    { width: 4.8, height: 0.28, depth: 3.9 },
+    scene
+  );
+  museumPlinth.position = new Vector3(0, 0.14, 0);
+  museumPlinth.material = stoneMat;
+  museumPlinth.receiveShadows = true;
+  museumPlinth.parent = museumRoot;
+
+  const museumHall = MeshBuilder.CreateBox(
+    "museumHall",
+    { width: 4.0, height: 2.35, depth: 3.1 },
+    scene
+  );
+  museumHall.position = new Vector3(0, 1.45, -0.1);
+  museumHall.material = creamWallMat;
+  museumHall.receiveShadows = true;
+  shadows.addShadowCaster(museumHall);
+  museumHall.parent = museumRoot;
+
+  const museumDome = MeshBuilder.CreateCylinder(
+    "museumDome",
+    { diameterTop: 2.2, diameterBottom: 3.8, height: 0.85, tessellation: 12 },
+    scene
+  );
+  museumDome.position = new Vector3(0, 3.05, -0.1);
+  museumDome.material = tealCanvasMat;
+  shadows.addShadowCaster(museumDome);
+  museumDome.parent = museumRoot;
+
+  const skylight = MeshBuilder.CreateCylinder(
+    "museumSkylight",
+    { diameter: 1.5, height: 0.22, tessellation: 16 },
+    scene
+  );
+  skylight.position = new Vector3(0, 3.55, -0.1);
+  skylight.material = cyanScreenMat;
+  skylight.parent = museumRoot;
+
+  for (const fx of [-1.05, 1.05]) {
+    const frame = MeshBuilder.CreateBox(
+      `museumFrame_${fx}`,
+      { width: 0.95, height: 1.1, depth: 0.12 },
+      scene
+    );
+    frame.position = new Vector3(fx, 1.45, 1.46);
+    frame.material = woodMat;
+    frame.parent = museumRoot;
+
+    const canvasArt = MeshBuilder.CreateBox(
+      `museumArt_${fx}`,
+      { width: 0.72, height: 0.86, depth: 0.15 },
+      scene
+    );
+    canvasArt.position = new Vector3(fx, 1.45, 1.47);
+    canvasArt.material = fx < 0 ? violetGlowMat : warmLanternMat;
+    canvasArt.parent = museumRoot;
+  }
+
+  const museumLight = new PointLight(
+    "museumLight",
+    new Vector3(6.6, 2.3, 4.4),
+    scene
+  );
+  museumLight.diffuse = new Color3(0.68, 0.86, 1.0);
+  museumLight.intensity = 3.2;
+  museumLight.range = 12;
+
+  // Streetlamps around the walkways
+  addLanternPost(scene, root, shadows, darkIronMat, warmLanternMat, new Vector3(-3.8, 0, -2.1), 0, true);
+  addLanternPost(scene, root, shadows, darkIronMat, warmLanternMat, new Vector3(3.9, 0, -1.9), 1, true);
+  addLanternPost(scene, root, shadows, darkIronMat, warmLanternMat, new Vector3(-2.3, 0, 5.2), 2, false);
+  addLanternPost(scene, root, shadows, darkIronMat, warmLanternMat, new Vector3(2.3, 0, 5.2), 3, false);
+
+  // Layered pine trees and stylized bushes around the perimeter
+  const pineMat = makePbr(scene, "pineMat", new Color3(0.12, 0.33, 0.24), 0.86, 0.02);
+  const pineLightMat = makePbr(scene, "pineLightMat", new Color3(0.16, 0.4, 0.29), 0.85, 0.02);
+
+  const treeCoords = [
+    new Vector3(-13.5, 0, -10.5),
+    new Vector3(-14.5, 0, -1.2),
+    new Vector3(-13.0, 0, 10.2),
+    new Vector3(13.2, 0, -9.8),
+    new Vector3(13.8, 0, 1.5),
+    new Vector3(10.5, 0, 10.8),
+    new Vector3(-1.8, 0, -13.2),
+    new Vector3(4.5, 0, -12.6),
+  ];
+
+  treeCoords.forEach((pos, idx) => {
+    const tree = new TransformNode(`pine_${idx}`, scene);
+    tree.position = pos;
+    const scale = 0.85 + (idx % 3) * 0.22;
+    tree.scaling.setAll(scale);
+    tree.parent = root;
+
+    const trunk = MeshBuilder.CreateCylinder(
+      `trunk_${idx}`,
+      { diameter: 0.42, height: 1.6, tessellation: 8 },
+      scene
+    );
+    trunk.position = new Vector3(0, 0.8, 0);
+    trunk.material = woodMat;
+    shadows.addShadowCaster(trunk);
+    trunk.parent = tree;
+
+    for (let tier = 0; tier < 3; tier++) {
+      const cone = MeshBuilder.CreateCylinder(
+        `canopy_${idx}_${tier}`,
+        {
+          diameterTop: 0,
+          diameterBottom: 2.8 - tier * 0.55,
+          height: 2.0 - tier * 0.2,
+          tessellation: 7,
+        },
+        scene
+      );
+      cone.position = new Vector3(0, 2.0 + tier * 1.15, 0);
+      cone.material = tier === 2 ? pineLightMat : pineMat;
+      shadows.addShadowCaster(cone);
+      cone.parent = tree;
+    }
+  });
+
+  // Ambient drifting fireflies
+  const fireflyMat = makePbr(
+    scene,
+    "fireflyMat",
+    new Color3(0.9, 1.0, 0.55),
+    0.2,
+    0,
+    new Color3(0.85, 0.98, 0.42)
+  );
+  const fireflies: FireflyMote[] = [];
+  const fireflyCenters = [
+    new Vector3(-7.8, 1.2, 5.8),
+    new Vector3(0, 1.4, 8.6),
+    new Vector3(-7.5, 1.5, -5.5),
+    new Vector3(7.5, 1.4, -4.5),
+    new Vector3(0, 1.3, 0),
+  ];
+
+  for (let i = 0; i < 18; i++) {
+    const center = fireflyCenters[i % fireflyCenters.length];
+    const mote = MeshBuilder.CreateSphere(
+      `firefly_${i}`,
+      { diameter: 0.09, segments: 6 },
+      scene
+    );
+    mote.material = fireflyMat;
+    mote.parent = root;
+    fireflies.push({
+      mesh: mote,
+      origin: center.add(
+        new Vector3(
+          Math.sin(i * 1.9) * 2.6,
+          (i % 4) * 0.35,
+          Math.cos(i * 2.3) * 2.6
+        )
+      ),
+      speed: 0.65 + (i % 5) * 0.18,
+      phase: i * 1.15,
+      radius: 0.55 + (i % 3) * 0.35,
+    });
+  }
+
+  // Tag landmarks for direct 3D hover & click interactivity
+  tagInteractive(monumentBase, "plaza", "Plaza Monument · Click to switch sky mood");
+  tagInteractive(plazaCore, "plaza", "Plaza Monument · Click to switch sky mood");
+  tagInteractive(workshopRoot, "workshop", "Workshop · Click to open Creations Studio");
+  tagInteractive(shopRoot, "shop", "Shop Stall · Click to open AI Trinket Shop");
+  tagInteractive(shrineRoot, "shrine", "Visitor Shrine · Click to leave a request");
+  tagInteractive(museumRoot, "museum", "Town Museum · Click to view AI Exhibits");
+  tagInteractive(waterDisc, "pond", "Quiet Pond · Click to splash ripples");
+  pondRipples.forEach((r) => tagInteractive(r, "pond", "Quiet Pond · Click to splash ripples"));
+
+  const landmarks: Record<LandmarkId, TownLandmark> = {
+    plaza: {
+      id: "plaza",
+      label: "Central Plaza",
+      standPosition: new Vector3(0, 0.14, 2.2),
+      lookAt: new Vector3(0, 0.8, 0),
+    },
+    workshop: {
+      id: "workshop",
+      label: "Code & Web Workshop",
+      standPosition: new Vector3(-5.0, 0.05, -2.9),
+      lookAt: new Vector3(-7.8, 1.2, -6.2),
+    },
+    shop: {
+      id: "shop",
+      label: "Creator Shop Stall",
+      standPosition: new Vector3(5.3, 0.05, -2.6),
+      lookAt: new Vector3(7.9, 1.2, -5.2),
+    },
+    shrine: {
+      id: "shrine",
+      label: "Visitor Shrine",
+      standPosition: new Vector3(0, 0.1, 5.8),
+      lookAt: new Vector3(0, 1.5, 8.6),
+    },
+    pond: {
+      id: "pond",
+      label: "Quiet Pond",
+      standPosition: new Vector3(-4.5, 0.05, 4.7),
+      lookAt: new Vector3(-7.8, 0.4, 5.8),
+    },
+    museum: {
+      id: "museum",
+      label: "Town Museum",
+      standPosition: new Vector3(5.1, 0.05, 3.8),
+      lookAt: new Vector3(8.2, 1.4, 5.6),
+    },
+  };
+
+  return {
+    root,
+    landmarks,
+    animatedMeshes: {
+      shrineCrystal,
+      shrineHalo,
+      shopArtifacts,
+      pondRipples,
+      plazaCore,
+      fireflies,
+    },
+  };
+}

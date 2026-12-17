@@ -1,0 +1,393 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import {
+  CREATIONS_DIR,
+  loadBrainConfig,
+  loadWorldState,
+  sanitizePublicConfig,
+  saveBrainConfig,
+  saveWorldState,
+} from "./store.mjs";
+import { ensureInitialCreationSeed, runCognitiveTick } from "./brain.mjs";
+import { buildAndSaveCreation } from "./creator.mjs";
+
+const isPublicMode =
+  process.argv.includes("--public") ||
+  Boolean(process.env.RENDER || process.env.PORT_PUBLIC);
+const PORT = Number(process.env.PORT || 4173);
+const HOST = process.env.HOST || (isPublicMode ? "0.0.0.0" : "127.0.0.1");
+const DIST_DIR = path.resolve(process.cwd(), "dist");
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".webp": "image/webp",
+  ".wasm": "application/wasm",
+  ".map": "application/json; charset=utf-8",
+};
+
+let worldState = loadWorldState();
+ensureInitialCreationSeed(worldState);
+saveWorldState(worldState);
+
+let brainConfig = loadBrainConfig();
+let isTicking = false;
+let tickTimer = null;
+const sseClients = new Set();
+const rateLimitMap = new Map();
+
+function checkRateLimit(req, bucket, maxHits = 8, windowMs = 60000) {
+  const ip =
+    String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() ||
+    req.socket.remoteAddress ||
+    "unknown";
+  const key = `${ip}:${bucket}`;
+  const now = Date.now();
+  const hits = (rateLimitMap.get(key) || []).filter((ts) => now - ts < windowMs);
+  if (hits.length >= maxHits) return false;
+  hits.push(now);
+  rateLimitMap.set(key, hits);
+  return true;
+}
+
+function broadcastState() {
+  const payload = JSON.stringify({
+    type: "state",
+    state: worldState,
+    config: sanitizePublicConfig(brainConfig),
+  });
+  for (const res of sseClients) {
+    try {
+      res.write(`data: ${payload}\n\n`);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
+async function triggerTick(options = {}) {
+  if (isTicking) return worldState;
+  isTicking = true;
+  try {
+    await runCognitiveTick(worldState, brainConfig, options);
+    saveWorldState(worldState);
+    broadcastState();
+  } finally {
+    isTicking = false;
+  }
+  return worldState;
+}
+
+function scheduleLoop() {
+  if (tickTimer) clearInterval(tickTimer);
+  const seconds = Math.max(5, Math.min(300, Number(brainConfig.tickIntervalSeconds) || 14));
+  tickTimer = setInterval(() => {
+    void triggerTick();
+  }, seconds * 1000);
+}
+
+function sendJson(res, statusCode, body) {
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(JSON.stringify(body));
+}
+
+function readRequestJson(req) {
+  return new Promise((resolve, reject) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.length > 1024 * 64) {
+        reject(new Error("Payload too large"));
+      }
+    });
+    req.on("end", () => {
+      if (!raw.trim()) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error("Invalid JSON"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function serveFileSafe(res, baseDir, relPath, isUserCreation = false) {
+  const normalized = path.normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, "");
+  const fullPath = path.join(baseDir, normalized);
+  if (!fullPath.startsWith(baseDir) || !fs.existsSync(fullPath)) {
+    return false;
+  }
+  const stat = fs.statSync(fullPath);
+  if (!stat.isFile()) return false;
+
+  const ext = path.extname(fullPath).toLowerCase();
+  const headers = {
+    "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
+    "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=3600",
+  };
+  if (isUserCreation) {
+    headers["Content-Security-Policy"] = "sandbox allow-scripts";
+  }
+  res.writeHead(200, headers);
+  fs.createReadStream(fullPath).pipe(res);
+  return true;
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  const pathname = decodeURIComponent(url.pathname);
+
+  if (req.method === "GET" && pathname === "/api/health") {
+    return sendJson(res, 200, {
+      ok: true,
+      tickCount: worldState.agent.tickCount,
+      provider: brainConfig.provider,
+    });
+  }
+
+  if (req.method === "GET" && pathname === "/api/state") {
+    return sendJson(res, 200, {
+      state: worldState,
+      config: sanitizePublicConfig(brainConfig),
+    });
+  }
+
+  if (req.method === "GET" && pathname === "/api/events") {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    });
+    sseClients.add(res);
+    res.write(
+      `data: ${JSON.stringify({
+        type: "state",
+        state: worldState,
+        config: sanitizePublicConfig(brainConfig),
+      })}\n\n`
+    );
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(": ping\n\n");
+      } catch {
+        clearInterval(keepAlive);
+      }
+    }, 20000);
+    req.on("close", () => {
+      clearInterval(keepAlive);
+      sseClients.delete(res);
+    });
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/offerings") {
+    if (!checkRateLimit(req, "offerings", 8, 60000)) {
+      return sendJson(res, 429, { error: "Too many offerings right now — try again in a minute." });
+    }
+    try {
+      const body = await readRequestJson(req);
+      const message = String(body.message || "").trim().slice(0, 160);
+      if (!message) {
+        return sendJson(res, 400, { error: "Offering message is required." });
+      }
+      worldState.offerings.unshift({
+        id: crypto.randomUUID(),
+        message,
+        createdAt: new Date().toISOString(),
+        read: false,
+      });
+      if (worldState.offerings.length > 30) worldState.offerings.length = 30;
+      saveWorldState(worldState);
+      await triggerTick({ forceLocation: "shrine" });
+      return sendJson(res, 200, { state: worldState });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (req.method === "POST" && pathname === "/api/interact/wave") {
+    if (!checkRateLimit(req, "wave", 20, 60000)) {
+      return sendJson(res, 429, { error: "Slow down a moment!" });
+    }
+    worldState.agent.drives.social = Math.min(100, worldState.agent.drives.social + 10);
+    worldState.agent.thought = `Hey visitor! ${worldState.agent.petName} and I are glad you stopped by!`;
+    worldState.diary.unshift({
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      location: worldState.agent.location,
+      state: worldState.agent.state,
+      text: "A visitor waved at me in town — gave a cheerful hop back!",
+    });
+    if (worldState.diary.length > 50) worldState.diary.length = 50;
+    saveWorldState(worldState);
+    broadcastState();
+    return sendJson(res, 200, { state: worldState });
+  }
+
+  if (req.method === "POST" && pathname === "/api/interact/think") {
+    if (!checkRateLimit(req, "think", 10, 60000)) {
+      return sendJson(res, 429, { error: "Please wait a few seconds between manual steps." });
+    }
+    const updated = await triggerTick();
+    return sendJson(res, 200, { state: updated });
+  }
+
+  if (req.method === "POST" && pathname === "/api/creations") {
+    if (!checkRateLimit(req, "creations", 6, 60000)) {
+      return sendJson(res, 429, { error: "Too many build requests — wait a minute." });
+    }
+    try {
+      const body = await readRequestJson(req);
+      const topic = String(body.topic || "Town Starlight Toy").trim().slice(0, 80);
+      const created = buildAndSaveCreation({
+        title: topic,
+        promptInspiration: `Requested in studio: ${topic}`,
+        kind: "On-Demand Workshop Build",
+      });
+      worldState.creations.unshift(created);
+      if (worldState.creations.length > 20) worldState.creations.length = 20;
+      worldState.agent.location = "workshop";
+      worldState.agent.state = "Building Website";
+      worldState.agent.thought = `Published "${created.title}" to Creations!`;
+      worldState.diary.unshift({
+        id: crypto.randomUUID(),
+        timestamp: new Date().toISOString(),
+        location: "Code & Web Workshop",
+        state: "Building Website",
+        text: `Built and published "${created.title}" as an interactive mini-site.`,
+      });
+      worldState.memories.unshift({
+        id: crypto.randomUUID(),
+        timestamp: new Date().toISOString(),
+        kind: "creation",
+        importance: 7,
+        tags: ["creation", "workshop"],
+        text: `Published mini-site "${created.title}" (${created.url}).`,
+      });
+      saveWorldState(worldState);
+      broadcastState();
+      return sendJson(res, 200, { creation: created, state: worldState });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (req.method === "POST" && pathname === "/api/shop/buy") {
+    if (!checkRateLimit(req, "shop", 15, 60000)) {
+      return sendJson(res, 429, { error: "Please wait a moment." });
+    }
+    try {
+      const body = await readRequestJson(req);
+      const item = worldState.shopItems.find((i) => i.id === body.itemId);
+      if (!item) {
+        return sendJson(res, 404, { error: "Shop item not found." });
+      }
+      item.sales = (item.sales || 0) + 1;
+      worldState.agent.starCoins += item.price;
+      worldState.agent.location = "shop";
+      worldState.agent.state = "Updating Shop";
+      worldState.agent.thought = `Yay! Someone picked up "${item.name}" (+${item.price} Star Coins)!`;
+      worldState.diary.unshift({
+        id: crypto.randomUUID(),
+        timestamp: new Date().toISOString(),
+        location: "Creator Shop Stall",
+        state: "Updating Shop",
+        text: `Sold "${item.name}" for ${item.price} Star Coins! Total saved: ${worldState.agent.starCoins} Star Coins.`,
+      });
+      worldState.memories.unshift({
+        id: crypto.randomUUID(),
+        timestamp: new Date().toISOString(),
+        kind: "observation",
+        importance: 7,
+        tags: ["shop", "sale", "coins"],
+        text: `Visitor bought "${item.name}" (+${item.price} Star Coins toward the midnight train ticket).`,
+      });
+      saveWorldState(worldState);
+      broadcastState();
+      return sendJson(res, 200, { state: worldState });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (req.method === "POST" && pathname === "/api/config") {
+    if (brainConfig.adminToken && brainConfig.adminToken.trim().length > 0) {
+      const provided = String(req.headers["x-admin-token"] || "");
+      if (provided !== brainConfig.adminToken) {
+        return sendJson(res, 403, { error: "Invalid or missing admin token." });
+      }
+    }
+    try {
+      const body = await readRequestJson(req);
+      const allowedProviders = new Set(["builtin", "ollama", "gemini", "openai"]);
+      const patch = {};
+      if (allowedProviders.has(body.provider)) patch.provider = body.provider;
+      if (typeof body.model === "string" && body.model.trim()) patch.model = body.model.trim();
+      if (typeof body.ollamaUrl === "string" && body.ollamaUrl.trim()) {
+        patch.ollamaUrl = body.ollamaUrl.trim();
+      }
+      if (typeof body.openaiBaseUrl === "string" && body.openaiBaseUrl.trim()) {
+        patch.openaiBaseUrl = body.openaiBaseUrl.trim();
+      }
+      if (typeof body.apiKey === "string" && body.apiKey.trim()) {
+        patch.apiKey = body.apiKey.trim();
+      }
+      if (typeof body.adminToken === "string") {
+        patch.adminToken = body.adminToken.trim();
+      }
+      if (body.clearApiKey === true) {
+        patch.apiKey = "";
+      }
+      if (typeof body.allowWebBrowse === "boolean") {
+        patch.allowWebBrowse = body.allowWebBrowse;
+      }
+      if (typeof body.tickIntervalSeconds === "number" && Number.isFinite(body.tickIntervalSeconds)) {
+        patch.tickIntervalSeconds = Math.max(5, Math.min(300, Math.round(body.tickIntervalSeconds)));
+      }
+
+      brainConfig = saveBrainConfig(patch);
+      scheduleLoop();
+      broadcastState();
+      return sendJson(res, 200, { config: sanitizePublicConfig(brainConfig) });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (req.method === "GET" && pathname.startsWith("/creations/")) {
+    const rel = pathname.slice("/creations/".length);
+    if (serveFileSafe(res, CREATIONS_DIR, rel, true)) return;
+    res.writeHead(404);
+    res.end("Creation not found");
+    return;
+  }
+
+  if (fs.existsSync(DIST_DIR)) {
+    const rel = pathname === "/" ? "index.html" : pathname.slice(1);
+    if (serveFileSafe(res, DIST_DIR, rel)) return;
+    if (serveFileSafe(res, DIST_DIR, "index.html")) return;
+  }
+
+  res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("Not found. Run `npm run build` first to build the frontend.");
+});
+
+scheduleLoop();
+server.listen(PORT, HOST, () => {
+  console.log(`Autonomous AI Town server running at http://${HOST}:${PORT}/`);
+});
