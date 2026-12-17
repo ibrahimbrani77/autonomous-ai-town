@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "Persistent autonomous AI 3D town powered by Babylon.js, TypeScript, Vite, and a cognitive Node.js brain",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "vite",
     "server": "node server/index.mjs",
