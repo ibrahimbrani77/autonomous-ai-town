@@ -27,6 +27,7 @@ import {
   addCustomPlace,
   buildPreviewTown,
 } from "../world/TownBuilder";
+import { CompanionLayer } from "../world/Companions";
 
 interface SplashRing {
   mesh: Mesh;
@@ -82,6 +83,7 @@ export class AutonomousTownPreviewScene implements GameScene {
   private moonLight!: DirectionalLight;
   private town!: BuiltTown;
   private shadows!: ShadowGenerator;
+  private companions!: CompanionLayer;
   private agent!: AutonomousAgentPreview;
   private overlay!: PreviewOverlay;
   private glowLayer!: GlowLayer;
@@ -160,6 +162,7 @@ export class AutonomousTownPreviewScene implements GameScene {
     this.createMoonAndStars();
     this.town = buildPreviewTown(this.scene, shadows);
     this.shadows = shadows;
+    this.companions = new CompanionLayer(this.scene, shadows, this.town.landmarks);
     this.agent = new AutonomousAgentPreview(this.scene, shadows, this.town.landmarks);
 
     this.overlay = new PreviewOverlay({
@@ -291,6 +294,7 @@ export class AutonomousTownPreviewScene implements GameScene {
 
   private applyServerState(state: WorldState, config?: BrainConfigPublic): void {
     for (const place of state.places || []) addCustomPlace(this.scene, this.town, this.shadows, place);
+    this.companions.sync(state.companions || []);
     this.agent.syncFromServer(state.agent.location, state.agent.thought);
     this.overlay.syncWorldState(state, config);
   }
@@ -440,6 +444,7 @@ export class AutonomousTownPreviewScene implements GameScene {
   public update(deltaSeconds: number): void {
     this.elapsed += deltaSeconds;
     this.agent.update(deltaSeconds);
+    this.companions.update(deltaSeconds);
 
     const {
       shrineCrystal,

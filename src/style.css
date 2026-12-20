@@ -929,3 +929,5 @@ body {
 .buy-btn { display: inline-block; margin-top: 8px; padding: 6px 12px; text-decoration: none; }
 .build-check { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
 .dock-btn.custom-place { color: #fcd34d; }
+.companion-dot { width: 10px; height: 10px; border-radius: 50%; flex: none; align-self: center; }
+.talk-line { margin-top: 6px; font-size: 12px; }

@@ -227,6 +227,47 @@ function visitorRecord(state, name) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Companions: beings Kiwi brings into the world                       */
+/* ------------------------------------------------------------------ */
+
+const MAX_COMPANIONS = 3;
+const COMPANION_COLORS = ["#f4a261", "#8ecae6", "#b5e48c", "#cdb4db", "#ffd166", "#e5989b"];
+const COMPANION_DOINGS = [
+  "spent a long time arranging pebbles by size, then by colour",
+  "hummed something tuneless by the pond",
+  "followed Mochi around at a polite distance",
+  "asked me a question I couldn't answer",
+  "napped on the warm step of the shrine",
+  "watched the trains and counted carriages out loud",
+  "tried to help at the workshop and mostly moved things around",
+  "found a bottle cap and wouldn't say where",
+  "sat in the library pretending to read",
+];
+
+function findCompanion(state, ref) {
+  const key = String(ref || "").trim().toLowerCase();
+  return state.companions.find((c) => c.id === ref || c.name.toLowerCase() === key) || null;
+}
+
+function companionLife(state) {
+  if (!state.companions.length || Math.random() > 0.15) return;
+  const c = pick(state.companions);
+  const places = Object.keys(PLACES).filter((p) => p !== "roost");
+  c.location = pick(places);
+  addDiary(state, { title: c.name, kind: "companion", text: `${c.name} ${pick(COMPANION_DOINGS)}.` });
+}
+
+async function companionReply(config, state, c, message) {
+  const res = await callConfiguredLlm(
+    config,
+    `You are ${c.name}, a ${c.species} who lives in a small town with Kiwi (a bird) and Mochi (a black cat). Kiwi brought you into the world, but you are your own being with your own tastes, opinions and moods. You can disagree, tease, be shy, or change the subject. Personality: ${c.personality}. Speak in 1-3 short sentences, concrete and in character. Reply JSON: {"reply": string, "mood": one or two words}`,
+    JSON.stringify({ kiwiSays: message, recentTalks: c.talks.slice(-4), whereYouAre: LOCATION_LABELS[c.location] || "around town" })
+  );
+  if (res.ok && res.data?.reply) return { reply: String(res.data.reply).slice(0, 300), mood: String(res.data.mood || c.mood).slice(0, 24) };
+  return { reply: pick(["Hm. Ask me again later.", "I was thinking about something else, sorry.", "Maybe. What do you think?"]), mood: c.mood };
+}
+
+/* ------------------------------------------------------------------ */
 /* Life that happens regardless of the LLM                             */
 /* ------------------------------------------------------------------ */
 
@@ -361,6 +402,8 @@ Your owner looks after the town and would love to help turn the best of what you
 
 You also have a REAL shop for real money. You can't take payments yourself: you propose a product with propose_product (usually based on something you've already made), your owner reviews it, and if they say yes they attach their own payment link and it goes on sale. The money goes to your owner, who uses it to buy you things and grow your town. Only propose things you've actually made or can clearly deliver. If your owner declines, learn from their note.
 
+You can bring companions into the world with create_companion. They are their own beings, not pets or servants: give them a real personality, then spend time with them (talk_to). Only do it when you actually want company or a collaborator.
+
 Write like a real small life: concrete, specific, sometimes mundane, sometimes wry. Small details (a ticket, a bottle cap, the 6:42 train) beat big abstractions. Never write marketing copy or sound like an AI.
 
 Each tick you get up to ${maxSteps} actions. On every step you see your state and the results of what you already did this tick. Use those results.
@@ -384,6 +427,8 @@ Tools (pick exactly ONE per step):
 - propose_idea {"title": string, "pitch": string, "whoWouldPay": string, "firstStep": string}  — pitch your owner a way to make money or build something real. It gets emailed to them. Rare and only when it's good.
 - propose_product {"title": string, "description": string, "priceUsd": number, "basedOn": "title of one of your creations, or empty", "why": string}  — ask your owner to put something in your real shop. They must approve it first.
 - build_place {"name": string, "kind": one of ${PLACE_KINDS.join("|")}, "purpose": string, "why": string}  — spend ${BUILD_COST} of your own coins to build a new place in town. It's yours to decide; build what your life actually needs.
+- create_companion {"name": string, "species": string, "personality": string, "why": string}  — bring a new being into the town (max ${MAX_COMPANIONS}, one a day). They will have their own mind.
+- talk_to {"companion": name, "message": string}  — talk with one of your companions and hear what they say.
 - notify_owner {"subject": string, "message": string}  — email your owner directly about something that really matters (max 3 a day).
 - create_shop_item {"itemName": string, "price": 2-25, "description": string}
 - remember {"text": string, "importance": 1-10}
@@ -742,6 +787,53 @@ async function executeTool(state, config, action, args) {
       return `${built.name} is built (place id "${built.id}"). You can walk_to it. ${agent.starCoins} coins left.`;
     }
 
+    case "create_companion": {
+      if (state.companions.length >= MAX_COMPANIONS) return `The town already has ${MAX_COMPANIONS} companions. Spend time with them.`;
+      const last = state.companions[state.companions.length - 1];
+      if (last && Date.now() - new Date(last.createdAt).getTime() < 24 * 3600000) return "You brought someone into the world very recently. Get to know them first.";
+      const name = String(args.name || "").trim().slice(0, 24);
+      if (!name || findCompanion(state, name)) return "They need a name of their own.";
+      const c = {
+        id: `c-${crypto.randomBytes(3).toString("hex")}`,
+        name,
+        species: String(args.species || "small creature").slice(0, 40),
+        personality: String(args.personality || "curious").slice(0, 240),
+        why: String(args.why || "").slice(0, 240),
+        color: COMPANION_COLORS[state.companions.length % COMPANION_COLORS.length],
+        location: agent.location,
+        mood: "new",
+        bond: 10,
+        createdAt: nowIso(),
+        talks: [],
+      };
+      state.companions.push(c);
+      bump(agent, "joy", 15);
+      bump(agent, "calm", 5);
+      addDiary(state, { title: `Meet ${name}`, kind: "companion", text: `${name} is here now: a ${c.species}. ${c.personality}. ${c.why}` });
+      addMemory(state, { kind: "observation", importance: 9, tags: ["companion", ...tokenize(name)], text: `I brought ${name} (${c.species}) into the world. Personality: ${c.personality}` });
+      setLatestChange(state, `${name} joined the town`);
+      tell("world", `Kiwi brought ${name} into the world`, `Kiwi created a companion: ${name}, a ${c.species}.\nPersonality: ${c.personality}\nWhy: ${c.why}`);
+      return `${name} exists now and is standing next to you. Say hello with talk_to.`;
+    }
+
+    case "talk_to": {
+      const c = findCompanion(state, args.companion);
+      if (!c) return `No companion called "${args.companion}". You have: ${state.companions.map((x) => x.name).join(", ") || "nobody yet"}.`;
+      const message = String(args.message || "").trim().slice(0, 300);
+      if (!message) return "Say something.";
+      c.location = agent.location;
+      const { reply, mood } = await companionReply(config, state, c, message);
+      c.mood = mood;
+      c.bond = Math.min(100, c.bond + 3);
+      c.talks.push({ at: nowIso(), kiwi: message, them: reply });
+      if (c.talks.length > 8) c.talks.splice(0, c.talks.length - 8);
+      bump(agent, "joy", 4);
+      bump(agent, "calm", 3);
+      addDiary(state, { title: `Talking with ${c.name}`, kind: "companion", text: `Me: "${message}" ${c.name}: "${reply}"` });
+      addMemory(state, { kind: "observation", importance: 5, tags: ["companion", ...tokenize(c.name)], text: `Told ${c.name} "${message}". They said "${reply}" (${mood}).` });
+      return `${c.name} (${mood}): "${reply}"`;
+    }
+
     case "notify_owner": {
       const today = nowIso().slice(0, 10);
       if (agent.notifyDate !== today) {
@@ -832,6 +924,7 @@ function promptSnapshot(state, town, options, thisTick, step, maxSteps) {
     visitorHint: step === 1 && options.forceLocation ? `Something happened at the ${options.forceLocation}.` : null,
     hobbies: Object.fromEntries(Object.entries(state.agent.hobbies).map(([k, v]) => [k, { level: v.level, sessions: v.sessions, lastLearned: v.notes[0] || "" }])),
     ideasPitched: state.ideas.slice(0, 3).map((i) => i.title),
+    companions: state.companions.map((c) => ({ name: c.name, species: c.species, personality: c.personality, mood: c.mood, bond: c.bond, lastTalk: c.talks[c.talks.length - 1] || null })),
     realShop: state.products.slice(0, 6).map((p) => ({ title: p.title, status: p.status, priceUsd: p.priceUsd, ownerNote: p.ownerNote || undefined })),
     collections: Object.fromEntries(Object.entries(state.collections).map(([k, v]) => [k, v.length])),
     yourRecentCreations: state.creations.slice(0, 6).map((c) => c.title),
@@ -970,6 +1063,7 @@ export async function runCognitiveTick(state, config, options = {}, onStep) {
 
   if (Math.random() < 0.2) addDiary(state, { title: agent.petName, kind: "pet", text: pick(MOCHI_LINES) });
   maybeSendDigest(state, town);
+  companionLife(state);
 
   if (isNightHour(town.hour)) {
     await sleepTick(state, config, town);

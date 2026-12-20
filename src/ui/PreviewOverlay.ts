@@ -42,7 +42,7 @@ const NEED_LABELS: Array<[keyof WorldState["agent"]["needs"], string]> = [
 
 const DIARY_FILTERS: Record<string, (kind: string) => boolean> = {
   all: () => true,
-  stories: (k) => ["making", "thread", "promise", "reflection", "wonder", "mood", "hobby", "idea"].includes(k),
+  stories: (k) => ["making", "thread", "promise", "reflection", "wonder", "mood", "hobby", "idea", "companion", "world"].includes(k),
   day: (k) => ["place", "food", "rest", "collect", "shop", "pet", "sleep", "dream"].includes(k),
   visitors: (k) => k === "visitor",
 };
@@ -791,6 +791,23 @@ export class PreviewOverlay {
       for (const st of t.steps.slice(-6)) steps.append(el("li", "", `${timeOf(st.at)} · ${st.text}`));
       card.append(steps);
       threadSec.append(card);
+    }
+
+    const companions = state.companions || [];
+    if (companions.length) {
+      const compSec = section("Companions");
+      for (const c of companions) {
+        const card = el("details", "diary-entry");
+        const sum = el("summary", "thread-summary");
+        const dot = el("span", "companion-dot");
+        dot.style.background = c.color;
+        sum.append(dot, el("span", "thread-title", `${c.name} · ${c.species}`), el("span", "thread-status", c.mood));
+        card.append(sum, el("div", "decision-reasoning", c.personality));
+        for (const t of c.talks.slice(-3)) {
+          card.append(el("div", "diary-entry-text talk-line", `Kiwi: ${t.kiwi}`), el("div", "because", `${c.name}: ${t.them}`));
+        }
+        compSec.append(card);
+      }
     }
 
     const places = state.places || [];
