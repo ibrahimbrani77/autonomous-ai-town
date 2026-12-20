@@ -15,7 +15,7 @@ services:
       - key: ADMIN_TOKEN
         generateValue: true
       - key: TICK_SECONDS
-        value: "60"
+        value: "180"
       - key: MAX_STEPS_PER_TICK
         value: "4"
       - key: TOWN_TZ
