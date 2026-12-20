@@ -416,7 +416,13 @@ async function executeTool(state, config, action, args) {
     case "eat": {
       walk(agent, "cafe");
       if (agent.starCoins < MEAL_PRICE) {
-        return `Your purse has ${agent.starCoins} coins; a meal is ${MEAL_PRICE}. You can't afford it right now.`;
+        if (agent.needs.fullness < 25) {
+          agent.state = "Eating";
+          bump(agent, "fullness", 30);
+          addDiary(state, { title: "Out for food", kind: "food", text: "Purse was empty. The cafe owner slid a bowl of soup across and said I could pay another time." });
+          return `You couldn't pay, but the cafe owner fed you anyway. Fullness ${agent.needs.fullness}. You owe them one.`;
+        }
+        return `Your purse has ${agent.starCoins} coins; a meal is ${MEAL_PRICE}. You can't afford it right now (sell something at the shop, or finish things people like).`;
       }
       agent.starCoins -= MEAL_PRICE;
       agent.state = "Eating";
@@ -485,6 +491,9 @@ async function executeTool(state, config, action, args) {
         thread = state.threads.find((t) => t.kind === "making" && t.status === "going" && t.forThread === promise.id) || null;
       }
       if (!thread || thread.kind !== "making") {
+        thread = state.threads.find((t) => t.kind === "making" && t.status === "going" && t.title.toLowerCase() === title.toLowerCase()) || null;
+      }
+      if (!thread) {
         thread = newThread(state, { kind: "making", title, by: promise ? promise.by : "self", firstStep: `Started: ${concept.slice(0, 160)}` });
         if (promise) thread.forThread = promise.id;
       }
@@ -503,6 +512,7 @@ async function executeTool(state, config, action, args) {
       if (promise) threadStep(promise, `Made "${created.title}" for this: ${created.url}`);
       bump(agent, "energy", -10);
       bump(agent, "joy", html ? 12 : 3);
+      if (html) agent.starCoins += 2; // tips from people who play with it
       if (args.interest) adjustInterest(state, args.interest, 7);
       addMemory(state, { kind: "creation", importance: 8, tags: ["making", ...tokenize(title).slice(0, 3)], text: `Made "${title}" v${thread.versions}: ${concept.slice(0, 160)}` });
       const because = thread.by !== "self" ? thread.by : null;
@@ -583,7 +593,8 @@ async function executeTool(state, config, action, args) {
     case "wish_for": {
       const thing = String(args.thing || "").trim().slice(0, 80);
       if (!thing) return "Wish for what?";
-      if (state.wants.some((w) => w.status === "waiting" && w.thing.toLowerCase() === thing.toLowerCase())) return "You already asked for that.";
+      const already = state.wants.find((w) => w.thing.toLowerCase() === thing.toLowerCase());
+      if (already) return already.status === "done" ? `You already have that: ${already.told || "it was added"}.` : "You already asked for that.";
       state.wants.unshift({ id: `w-${crypto.randomBytes(3).toString("hex")}`, thing, why: String(args.why || "").slice(0, 200), status: "waiting", askedAt: nowIso(), told: null });
       if (state.wants.length > 20) state.wants.length = 20;
       addDiary(state, { title: "A wish", kind: "want", text: `I wish the town had ${thing}. ${String(args.why || "").slice(0, 180)}` });
@@ -818,7 +829,7 @@ export async function runCognitiveTick(state, config, options = {}, onStep) {
 
   if (Math.random() < 0.2) addDiary(state, { title: agent.petName, kind: "pet", text: pick(MOCHI_LINES) });
 
-  if (isNightHour(town.hour) && !options.forceLocation) {
+  if (isNightHour(town.hour)) {
     await sleepTick(state, config, town);
     trackMood(state);
     return state;
