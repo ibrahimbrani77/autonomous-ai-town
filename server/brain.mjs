@@ -80,10 +80,37 @@ function townParts(date = new Date()) {
     hour: "2-digit",
     minute: "2-digit",
     hour12: false,
+    weekday: "short",
   }).formatToParts(date);
   const get = (t) => parts.find((p) => p.type === t)?.value || "00";
   const hour = Number(get("hour")) % 24;
-  return { hour, label: `${String(hour).padStart(2, "0")}:${get("minute")}`, dateKey: `${get("year")}-${get("month")}-${get("day")}` };
+  return { hour, label: `${String(hour).padStart(2, "0")}:${get("minute")}`, dateKey: `${get("year")}-${get("month")}-${get("day")}`, weekday: get("weekday"), month: Number(get("month")), day: Number(get("day")) };
+}
+
+const SEASONS = ["winter", "winter", "spring", "spring", "spring", "summer", "summer", "summer", "autumn", "autumn", "autumn", "winter"];
+
+/** Town events come from the calendar, not the model: free, predictable, and shared by everyone. */
+export function townEvent(town) {
+  const h = town.hour;
+  if (town.day === 1 && h >= 10 && h < 22) return { name: "Founders' Day", place: "plaza", note: "The town's monthly birthday. Lanterns, cake, everyone at the plaza." };
+  if (town.weekday === "Sat" && h >= 17 && h < 23) return { name: "Night Market", place: "shop", note: "Stalls by the shop. A good night to sell things and show what you've made." };
+  if (town.weekday === "Wed" && h >= 15 && h < 18) return { name: "Reading Hour", place: "library", note: "Everyone reads at the library. Share something you learned." };
+  if (town.weekday === "Sun" && h >= 9 && h < 13) return { name: "Quiet Sunday", place: "pond", note: "A slow morning by the pond. No rushing." };
+  return null;
+}
+
+function eventLife(state, town) {
+  const ev = townEvent(town);
+  state.town.event = ev ? ev.name : null;
+  state.town.season = SEASONS[(town.month || 1) - 1];
+  if (!ev) return;
+  const key = `${town.dateKey}:${ev.name}`;
+  if (state.agent.lastEventKey === key) {
+    if (state.agent.location === ev.place) bump(state.agent, "joy", 3);
+    return;
+  }
+  state.agent.lastEventKey = key;
+  addDiary(state, { title: ev.name, kind: "world", text: `It's ${ev.name} today. ${ev.note}` });
 }
 
 function isNightHour(hour) {
@@ -308,6 +335,7 @@ Decide what you do for the next hour. Be concrete, small and in character. Reply
       yourMood: due.mood,
       kiwiIsAt: LOCATION_LABELS[state.agent.location],
       kiwiIsDoing: state.agent.thought,
+      townEvent: state.town?.event || null,
       recentTalksWithKiwi: (due.talks || []).slice(-3),
       recentTownNews: state.diary.slice(0, 5).map((d) => d.text.slice(0, 120)),
     }),
@@ -1117,6 +1145,7 @@ function promptSnapshot(state, town, options, thisTick, step, maxSteps) {
     hobbies: Object.fromEntries(Object.entries(state.agent.hobbies).map(([k, v]) => [k, { level: v.level, sessions: v.sessions, lastLearned: v.notes[0] || "" }])),
     ideasPitched: state.ideas.slice(0, 3).map((i) => i.title),
     messagesFromOthers: state.beingMessages.slice(0, 4),
+    todayInTown: { season: state.town?.season, event: townEvent(town) },
     commissions: state.commissions.filter((c) => c.status === "requested" || c.status === "paid").slice(0, 4).map((c) => ({ id: c.id, from: c.visitor, request: c.request, status: c.status === "paid" ? "PAID: deliver it" : "needs your quote" })),
     yourSelf: state.agent.selfModel.sections,
     companions: state.companions.map((c) => ({ name: c.name, species: c.species, personality: c.personality, mood: c.mood, bond: c.bond, lastTalk: c.talks[c.talks.length - 1] || null })),
@@ -1256,6 +1285,7 @@ export async function runCognitiveTick(state, config, options = {}, onStep) {
   agent.tickCount += 1;
   agent.lastTickAt = nowIso();
   state.town = { time: town.label, isNight: isNightHour(town.hour), tz: TOWN_TZ };
+  eventLife(state, town);
   expirePromises(state);
 
   if (Math.random() < 0.08) addDiary(state, { title: agent.petName, kind: "pet", text: pick(MOCHI_LINES) });

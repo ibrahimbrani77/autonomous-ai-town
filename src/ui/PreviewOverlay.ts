@@ -534,7 +534,7 @@ export class PreviewOverlay {
     this.renderNow(state);
     if (!this.lifeBox.contains(document.activeElement)) this.renderLife(state);
     if (!this.ownerBox.contains(document.activeElement)) this.renderOwner(state);
-    this.clockText.textContent = state.town ? `${state.town.isNight ? "☾" : "☀"} ${state.town.time}` : "";
+    this.clockText.textContent = state.town ? `${state.town.isNight ? "☾" : "☀"} ${state.town.time}${state.town.event ? ` · ${state.town.event}` : ""}` : "";
 
     // Needs
     this.drivesBox.innerHTML = "";
