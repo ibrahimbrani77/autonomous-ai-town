@@ -1043,7 +1043,8 @@ async function runFallbackTick(state, config, options = {}) {
   if (place === "pond" || place === "library") bump(agent, "calm", 6);
   const line = pick(PLACE_FLAVOR[place] || ["Wandered about."]);
   agent.thought = line.slice(0, 110);
-  addDiary(state, { text: line });
+  // scripted lines only go in the diary if they haven't appeared recently
+  if (!state.diary.slice(0, 40).some((d) => d.text === line)) addDiary(state, { text: line });
   return log(`visit(${place})`, LOCATION_LABELS[place]);
 }
 
