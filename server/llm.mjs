@@ -10,6 +10,34 @@ export function isLlmConfigured(config) {
 
 const llmHealth = { backoffUntil: 0, failures: 0, lastError: "", lastOkAt: "", lastModel: "" };
 let geminiRanking = null;
+/** Gemini quotas are per model: a 429 rests only that model, so others keep thinking. */
+const modelRestUntil = new Map();
+const modelStrikes = new Map();
+const routeStats = { lite: 0, main: 0, rerouted: 0 };
+
+function restModel(model, body) {
+  const strikes = (modelStrikes.get(model) || 0) + 1;
+  modelStrikes.set(model, strikes);
+  const daily = /per.?day|PerDay|daily/i.test(body || "");
+  const ms = daily ? 60 * 60000 : Math.min(30 * 60000, 60000 * 2 ** (strikes - 1));
+  modelRestUntil.set(model, Date.now() + ms);
+  console.log(`[brain] gemini "${model}" resting ${Math.round(ms / 60000)}m (${daily ? "daily quota" : "rate limit"})`);
+}
+const isResting = (m) => (modelRestUntil.get(m) || 0) > Date.now();
+
+/** Models to try for a tier, best first. "lite" = cheap/high-limit model for routine steps. */
+async function candidates(config, tier) {
+  if (!geminiRanking) geminiRanking = await rankGeminiModels(config.apiKey);
+  const main = config.model || "gemini-2.5-flash";
+  const lite = process.env.AI_MODEL_LITE || geminiRanking.find((m) => m.includes("lite")) || main;
+  const rest = geminiRanking.filter((m) => m !== main && m !== lite);
+  const order = tier === "lite" ? [lite, main, ...rest] : [main, lite, ...rest];
+  return [...new Set(order)];
+}
+
+export function getRouteStats() {
+  return { ...routeStats, resting: [...modelRestUntil].filter(([, t]) => t > Date.now()).map(([m, t]) => ({ model: m, until: new Date(t).toISOString() })) };
+}
 
 export function getLlmHealth() {
   const resting = Date.now() < llmHealth.backoffUntil;
@@ -19,6 +47,7 @@ export function getLlmHealth() {
     backoffUntil: resting ? new Date(llmHealth.backoffUntil).toISOString() : null,
     lastOkAt: llmHealth.lastOkAt,
     lastModel: llmHealth.lastModel,
+    routing: getRouteStats(),
   };
 }
 
@@ -145,17 +174,16 @@ export async function callConfiguredLlm(config, systemPrompt, userPrompt, opts =
           clearTimeout(t);
         }
       };
-      const ranked = async () => {
-        if (!geminiRanking) geminiRanking = await rankGeminiModels(config.apiKey);
-        return geminiRanking;
-      };
-
-      let model = config.model || "gemini-2.5-flash";
+      const tier = opts.tier === "lite" ? "lite" : "main";
+      const list = await candidates(config, tier);
+      const usable = list.filter((m) => !isResting(m));
+      if (!usable.length) return { ok: false, error: "backoff" };
+      let model = usable[0];
       let res = null;
       let lastError = null;
-      const tried = new Set();
-      for (let i = 0; i < 3; i += 1) {
-        tried.add(model);
+      let errBody = "";
+      for (let i = 0; i < Math.min(3, usable.length); i += 1) {
+        model = usable[i];
         try {
           res = await attempt(model);
           lastError = null;
@@ -165,17 +193,19 @@ export async function callConfiguredLlm(config, systemPrompt, userPrompt, opts =
         }
         if (res?.ok) break;
         const status = res?.status;
-        // 404: model retired -> switch permanently. 503/timeout: overloaded -> try the next model this time.
-        if (status !== 404 && status !== 503 && res) break;
-        const next = (await ranked()).find((m) => !tried.has(m));
-        if (!next) break;
-        if (status === 404) {
-          console.log(`[brain] gemini model "${model}" unavailable; switching to "${next}"`);
-          config.model = next;
-        } else {
-          console.log(`[brain] gemini model "${model}" overloaded (${status || "timeout"}); trying "${next}"`);
-        }
-        model = next;
+        if (status === 429) {
+          errBody = await res.clone().text().catch(() => "");
+          restModel(model, errBody);
+        } else if (status === 404) {
+          modelRestUntil.set(model, Date.now() + 24 * 3600000);
+          if (model === config.model) console.log(`[brain] gemini model "${model}" unavailable`);
+        } else if (status !== 503 && res) break;
+        if (usable[i + 1]) console.log(`[brain] gemini "${model}" ${status || "timeout"}; trying "${usable[i + 1]}"`);
+      }
+      if (res?.ok) {
+        routeStats[tier] += 1;
+        if (model !== list[0]) routeStats.rerouted += 1;
+        modelStrikes.set(model, 0);
       }
       if (!res) throw lastError;
       if (!res.ok) await failFromResponse("gemini", res);
@@ -213,7 +243,9 @@ export async function callConfiguredLlm(config, systemPrompt, userPrompt, opts =
     const message = timedOut ? "LLM request timed out" : String(err?.message || err).slice(0, 160);
     llmHealth.lastError = message;
     const networkError = !(err instanceof LlmError);
-    if (timedOut || networkError || status === 429 || status >= 500) {
+    if (status === 429 && config.provider === "gemini") {
+      // per-model rest already applied; global backoff only once every model is resting
+    } else if (timedOut || networkError || status === 429 || status >= 500) {
       llmHealth.failures += 1;
       const waitMs = Math.min(15 * 60000, 30000 * 2 ** (llmHealth.failures - 1));
       llmHealth.backoffUntil = Date.now() + waitMs;

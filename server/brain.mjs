@@ -286,7 +286,8 @@ Decide what you do for the next hour. Be concrete, small and in character. Reply
       kiwiIsDoing: state.agent.thought,
       recentTalksWithKiwi: (due.talks || []).slice(-3),
       recentTownNews: state.diary.slice(0, 5).map((d) => d.text.slice(0, 120)),
-    })
+    }),
+    { tier: "lite" }
   );
   const target = due.isPet ? state.mochi : state.companions.find((c) => c.id === due.id);
   target.lastTurnAt = nowIso();
@@ -307,7 +308,8 @@ async function companionReply(config, state, c, message) {
   const res = await callConfiguredLlm(
     config,
     `You are ${c.name}, a ${c.species} who lives in a small town with Kiwi (a bird) and Mochi (a black cat). Kiwi brought you into the world, but you are your own being with your own tastes, opinions and moods. You can disagree, tease, be shy, or change the subject. Personality: ${c.personality}. Speak in 1-3 short sentences, concrete and in character. Reply JSON: {"reply": string, "mood": one or two words}`,
-    JSON.stringify({ kiwiSays: message, recentTalks: c.talks.slice(-4), whereYouAre: LOCATION_LABELS[c.location] || "around town" })
+    JSON.stringify({ kiwiSays: message, recentTalks: c.talks.slice(-4), whereYouAre: LOCATION_LABELS[c.location] || "around town" }),
+    { tier: "lite" }
   );
   if (res.ok && res.data?.reply) return { reply: String(res.data.reply).slice(0, 300), mood: String(res.data.mood || c.mood).slice(0, 24) };
   return { reply: pick(["Hm. Ask me again later.", "I was thinking about something else, sorry.", "Maybe. What do you think?"]), mood: c.mood };
@@ -414,7 +416,8 @@ async function sleepTick(state, config, town) {
     const res = await callConfiguredLlm(
       config,
       `You are ${agent.name}, asleep. Write ONE short, strange, specific dream (under 45 words) that remixes things from your recent days. First person, past tense, no explanation. Reply JSON: {"dream": string}`,
-      state.memories.slice(0, 10).map((m) => m.text).join(" | ")
+      state.memories.slice(0, 10).map((m) => m.text).join(" | "),
+      { tier: "lite" }
     );
     if (res.ok && res.data?.dream) dream = String(res.data.dream);
     if (!dream) dream = `I was on a train made of lanterns and ${agent.petName} was the conductor. Every stop was the pond.`;
@@ -1035,7 +1038,8 @@ async function runFreeWillAgent(state, config, town, options, onStep) {
   let acted = false;
 
   for (let step = 1; step <= maxSteps; step += 1) {
-    const res = await callConfiguredLlm(config, systemPrompt, promptSnapshot(state, town, options, thisTick, step, maxSteps));
+    const important = step === 1 && (state.offerings.some((o) => !o.read) || Boolean(options.forceLocation));
+    const res = await callConfiguredLlm(config, systemPrompt, promptSnapshot(state, town, options, thisTick, step, maxSteps), { tier: important ? "main" : "lite" });
     if (!res.ok) {
       if (res.error !== "backoff") {
         if (/429|401|403/.test(res.error)) tell("brain", "Kiwi's brain is resting", `The LLM call failed: ${res.error}\nKiwi runs on instinct until it recovers.`);
