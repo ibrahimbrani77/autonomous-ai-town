@@ -21,7 +21,8 @@
     "@babylonjs/core": "^9.38.1",
     "@babylonjs/gui": "^9.38.1",
     "@babylonjs/loaders": "^9.38.1",
-    "@babylonjs/materials": "^9.38.1"
+    "@babylonjs/materials": "^9.38.1",
+    "redis": "^6.4.0"
   },
   "devDependencies": {
     "typescript": "^7.0.2",

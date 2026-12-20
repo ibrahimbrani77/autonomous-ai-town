@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { CREATIONS_DIR, ensureDataDirs } from "./store.mjs";
+import { persistCreation } from "./persist.mjs";
 
 const PALETTES = [
   { bg: "#070b16", accent: "#38bdf8", secondary: "#a855f7", label: "Moonlit Cyan" },
@@ -48,6 +49,7 @@ export function buildAndSaveCreation({
       : generateProceduralMiniSiteHtml(title, promptInspiration, kind);
 
   fs.writeFileSync(filePath, html, "utf8");
+  persistCreation(filename, html);
 
   return {
     id: crypto.randomUUID(),

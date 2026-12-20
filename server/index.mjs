@@ -1,10 +1,12 @@
 import http from "node:http";
 import { notifyOwner, notifyConfigured } from "./notify.mjs";
+import { flushNow, persistStatus, restoreFromStore } from "./persist.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import {
   CREATIONS_DIR,
+  STATE_FILE,
   loadBrainConfig,
   loadWorldState,
   sanitizePublicConfig,
@@ -35,6 +37,7 @@ const MIME_TYPES = {
   ".map": "application/json; charset=utf-8",
 };
 
+await restoreFromStore({ stateFile: STATE_FILE, creationsDir: CREATIONS_DIR });
 let worldState = loadWorldState();
 ensureInitialCreationSeed(worldState);
 saveWorldState(worldState);
@@ -60,7 +63,7 @@ function checkRateLimit(req, bucket, maxHits = 8, windowMs = 60000) {
 }
 
 function publicConfig() {
-  return { ...sanitizePublicConfig(brainConfig), brainHealth: getLlmHealth(), emailAlerts: notifyConfigured() };
+  return { ...sanitizePublicConfig(brainConfig), brainHealth: getLlmHealth(), emailAlerts: notifyConfigured(), memory: persistStatus() };
 }
 
 function broadcastState() {
@@ -424,3 +427,14 @@ scheduleLoop();
 server.listen(PORT, HOST, () => {
   console.log(`Autonomous AI Town server running at http://${HOST}:${PORT}/`);
 });
+
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  process.once(signal, async () => {
+    try {
+      saveWorldState(worldState);
+      await flushNow();
+    } finally {
+      process.exit(0);
+    }
+  });
+}

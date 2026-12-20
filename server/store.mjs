@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { persistState } from "./persist.mjs";
 
 export const DATA_DIR = path.resolve(process.cwd(), "data");
 export const CREATIONS_DIR = path.join(DATA_DIR, "creations");
-const STATE_FILE = path.join(DATA_DIR, "world-state.json");
+export const STATE_FILE = path.join(DATA_DIR, "world-state.json");
 const CONFIG_FILE = path.join(DATA_DIR, "brain-config.json");
 
 export function ensureDataDirs() {
@@ -158,6 +159,7 @@ export function saveWorldState(state) {
   const tmpFile = `${STATE_FILE}.tmp`;
   fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), "utf8");
   fs.renameSync(tmpFile, STATE_FILE);
+  persistState(state);
 }
 
 export function getDefaultBrainConfig() {
