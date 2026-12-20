@@ -9,7 +9,7 @@ services:
       - key: AI_PROVIDER
         value: gemini
       - key: AI_MODEL
-        value: gemini-2.5-flash
+        value: gemini-3.6-flash
       - key: GEMINI_API_KEY
         sync: false
       - key: ADMIN_TOKEN
@@ -18,3 +18,9 @@ services:
         value: "60"
       - key: MAX_STEPS_PER_TICK
         value: "4"
+      - key: TOWN_TZ
+        value: Etc/GMT-3
+      - key: RESEND_API_KEY
+        sync: false
+      - key: OWNER_EMAIL
+        sync: false

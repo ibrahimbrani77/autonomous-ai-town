@@ -1,4 +1,5 @@
 import http from "node:http";
+import { notifyOwner, notifyConfigured } from "./notify.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -59,7 +60,7 @@ function checkRateLimit(req, bucket, maxHits = 8, windowMs = 60000) {
 }
 
 function publicConfig() {
-  return { ...sanitizePublicConfig(brainConfig), brainHealth: getLlmHealth() };
+  return { ...sanitizePublicConfig(brainConfig), brainHealth: getLlmHealth(), emailAlerts: notifyConfigured() };
 }
 
 function broadcastState() {
@@ -349,6 +350,7 @@ async function handleRequest(req, res) {
       worldState.diary.unshift({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), title: "Sold something", kind: "shop", location: "Creator Shop Stall", state: a.state, text: `Someone bought "${item.name}" (+${item.price} coins). Purse: ${a.starCoins}.`, likes: 0 });
       if (worldState.diary.length > 80) worldState.diary.length = 80;
       worldState.memories.unshift({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), kind: "observation", importance: 6, tags: ["shop", "sale", "coins"], text: `A visitor bought "${item.name}" (+${item.price} coins).` });
+      void notifyOwner("sale", `Someone bought "${item.name}"`, `A visitor bought "${item.name}" for ${item.price} Star Coins. Kiwi now has ${a.starCoins}.\nTotal sales of this item: ${item.sales}.`);
       saveWorldState(worldState);
       broadcastState();
       return sendJson(res, 200, { state: worldState });

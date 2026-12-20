@@ -119,6 +119,7 @@ export interface WorldState {
     asleep?: boolean;
     latestChange?: { text: string; because: string | null; at: string } | null;
     moodHistory?: Array<{ t: string; v: number }>;
+    hobbies?: Record<string, { sessions: number; level: number; firstAt: string; lastAt?: string; notes: string[] }>;
     interests: Record<string, number>;
     tickCount: number;
     lastTickAt: string;
@@ -133,6 +134,7 @@ export interface WorldState {
   wants?: TownWant[];
   visitors?: Record<string, VisitorRecord>;
   collections?: Record<string, string[]>;
+  ideas?: Array<{ id: string; title: string; pitch: string; whoWouldPay: string; firstStep: string; at: string; status: string }>;
   town?: { time: string; isNight: boolean; tz: string } | null;
 }
 
@@ -147,6 +149,7 @@ export interface BrainConfigPublic {
   hasApiKey: boolean;
   isLlmActive: boolean;
   requiresAdminToken: boolean;
+  emailAlerts?: boolean;
   brainHealth?: {
     status: "ok" | "error" | "resting";
     lastError: string;

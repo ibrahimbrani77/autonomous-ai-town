@@ -136,7 +136,10 @@ export function migrateState(st) {
   a.asleep ??= false;
   a.lastDreamDate ??= "";
   if (!Array.isArray(a.moodHistory)) a.moodHistory = [];
-  for (const key of ["decisionLog", "threads", "wants", "offerings", "diary", "memories", "creations", "shopItems"]) {
+  if (!a.hobbies || typeof a.hobbies !== "object") a.hobbies = {};
+  a.lastDigestDate ??= "";
+  a.notifyCount ??= 0;
+  for (const key of ["decisionLog", "threads", "wants", "ideas", "offerings", "diary", "memories", "creations", "shopItems"]) {
     if (!Array.isArray(st[key])) st[key] = [];
   }
   if (!st.visitors || typeof st.visitors !== "object") st.visitors = {};

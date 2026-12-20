@@ -41,7 +41,7 @@ const NEED_LABELS: Array<[keyof WorldState["agent"]["needs"], string]> = [
 
 const DIARY_FILTERS: Record<string, (kind: string) => boolean> = {
   all: () => true,
-  stories: (k) => ["making", "thread", "promise", "reflection", "wonder", "mood"].includes(k),
+  stories: (k) => ["making", "thread", "promise", "reflection", "wonder", "mood", "hobby", "idea"].includes(k),
   day: (k) => ["place", "food", "rest", "collect", "shop", "pet", "sleep", "dream"].includes(k),
   visitors: (k) => k === "visitor",
 };
@@ -637,6 +637,30 @@ export class PreviewOverlay {
       for (const st of t.steps.slice(-6)) steps.append(el("li", "", `${timeOf(st.at)} · ${st.text}`));
       card.append(steps);
       threadSec.append(card);
+    }
+
+    const hobbySec = section("Hobbies");
+    const hobbies = Object.entries(state.agent.hobbies || {}).sort((x, y) => y[1].sessions - x[1].sessions);
+    if (!hobbies.length) hobbySec.append(el("div", "hint", "Still looking for something to love."));
+    for (const [name, h] of hobbies.slice(0, 8)) {
+      const card = el("div", "diary-entry");
+      card.append(el("div", "diary-entry-meta", `${name} · level ${h.level} · ${h.sessions} sessions`));
+      if (h.notes[0]) card.append(el("div", "diary-entry-text", h.notes[0]));
+      hobbySec.append(card);
+    }
+
+    const ideas = state.ideas || [];
+    if (ideas.length) {
+      const ideaSec = section("Ideas Kiwi pitched");
+      for (const i of ideas.slice(0, 6)) {
+        const card = el("details", "diary-entry");
+        const sum = el("summary", "thread-summary");
+        sum.append(el("span", "thread-title", i.title), el("span", "thread-status", timeOf(i.at)));
+        card.append(sum, el("div", "diary-entry-text", i.pitch));
+        if (i.whoWouldPay) card.append(el("div", "decision-reasoning", `Who would pay: ${i.whoWouldPay}`));
+        if (i.firstStep) card.append(el("div", "because", `First step: ${i.firstStep}`));
+        ideaSec.append(card);
+      }
     }
 
     const wantSec = section("Wants");

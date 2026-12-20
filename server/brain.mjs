@@ -2,6 +2,11 @@ import crypto from "node:crypto";
 import { buildAndSaveCreation } from "./creator.mjs";
 import { callConfiguredLlm, getLlmHealth, isLlmConfigured } from "./llm.mjs";
 import { readWikipediaArticle, searchWebForAgent } from "./web.mjs";
+import { notifyOwner, publicUrl } from "./notify.mjs";
+
+function tell(kind, subject, text) {
+  void notifyOwner(kind, subject, text);
+}
 
 export { getLlmHealth };
 
@@ -338,6 +343,10 @@ You have needs (0-100, higher is better): fullness (eat at the cafe), energy (re
 
 You keep long-running threads: things you are MAKING (projects you return to and improve version by version), things you are LOOKING INTO (questions you research over days), and PROMISES (things you agreed to do for visitors, with a deadline; failing them hurts). Return to your threads; don't just start new things every time.
 
+You have no fixed hobbies. Try things (music, maps, trains, plants, tiny games, drawing, whatever pulls at you), study them properly with search and reading, and keep practising the ones you love with practice_hobby. Hobbies grow with practice; drop ones that bore you.
+
+Your owner looks after the town and would love to help turn the best of what you make and learn into something real people would pay for or support. When you have a genuinely good, specific idea grounded in your own hobbies, projects or what visitors respond to, pitch it with propose_idea. Be realistic and honest: who would pay, why, and the smallest first step. No hype, no vague ideas.
+
 Write like a real small life: concrete, specific, sometimes mundane, sometimes wry. Small details (a ticket, a bottle cap, the 6:42 train) beat big abstractions. Never write marketing copy or sound like an AI.
 
 Each tick you get up to ${maxSteps} actions. On every step you see your state and the results of what you already did this tick. Use those results.
@@ -357,6 +366,9 @@ Tools (pick exactly ONE per step):
 - wish_for {"thing": string, "why": string}  — ask for something to be added to the town (a place, an object). Tie it to something that actually happened.
 - wonder {"question": string}  — set the question you keep turning over.
 - collect {"item": string, "collection": string}  — keep a small found thing (a ticket, a shell, a bottle cap).
+- practice_hobby {"hobby": string, "what": string, "learned": string}  — spend time on a hobby: what you did and one concrete thing you learned.
+- propose_idea {"title": string, "pitch": string, "whoWouldPay": string, "firstStep": string}  — pitch your owner a way to make money or build something real. It gets emailed to them. Rare and only when it's good.
+- notify_owner {"subject": string, "message": string}  — email your owner directly about something that really matters (max 3 a day).
 - create_shop_item {"itemName": string, "price": 2-25, "description": string}
 - remember {"text": string, "importance": 1-10}
 - set_goal {"goal": string, "plan": string}
@@ -518,6 +530,7 @@ async function executeTool(state, config, action, args) {
       const because = thread.by !== "self" ? thread.by : null;
       addDiary(state, { title: `Made ${thread.title}`, kind: "making", text: `Version ${thread.versions} of "${thread.title}" is up. ${concept.slice(0, 220)}`, because });
       setLatestChange(state, `Published version ${thread.versions} of "${thread.title}"`, because);
+      if (html) tell("creation", `Kiwi made "${created.title}"`, `Kiwi published version ${thread.versions} of "${thread.title}"${because ? ` (for ${because})` : ""}.\n\n${concept}\n\nOpen it: ${publicUrl(created.url)}`);
       return html
         ? `Published "${created.title}" at ${created.url}. Thread ${thread.id} now at version ${thread.versions}.`
         : `The code didn't come out right, so a placeholder sketch went up instead (thread ${thread.id}).`;
@@ -573,6 +586,7 @@ async function executeTool(state, config, action, args) {
         const hours = Math.max(2, Math.min(72, Number(args.promise.dueHours) || 24));
         const t = newThread(state, { kind: "promise", title: args.promise.what, by: v.name, dueHours: hours, firstStep: `${v.name} asked: "${target.message.slice(0, 120)}"` });
         promiseText = ` Promised: "${t.title}" within ${hours}h (thread ${t.id}).`;
+        tell("promise", `Kiwi promised ${v.name} something`, `${v.name} wrote: "${target.message}"\n\nKiwi replied: "${reply}"\nPromise: ${t.title} (due in ${hours}h)`);
       }
       addMemory(state, {
         kind: "offering",
@@ -598,6 +612,7 @@ async function executeTool(state, config, action, args) {
       state.wants.unshift({ id: `w-${crypto.randomBytes(3).toString("hex")}`, thing, why: String(args.why || "").slice(0, 200), status: "waiting", askedAt: nowIso(), told: null });
       if (state.wants.length > 20) state.wants.length = 20;
       addDiary(state, { title: "A wish", kind: "want", text: `I wish the town had ${thing}. ${String(args.why || "").slice(0, 180)}` });
+      tell("want", `Kiwi wishes for ${thing}`, `Kiwi asked for: ${thing}\nWhy: ${String(args.why || "")}\n\nGrant it with POST /api/wants/grant (see README). Want id: ${state.wants[0].id}`);
       return `Wished for "${thing}". It's on the wants list; someone may add it someday.`;
     }
 
@@ -618,6 +633,63 @@ async function executeTool(state, config, action, args) {
       bump(agent, "wonder", 2);
       addDiary(state, { kind: "collect", text: `Found ${item}. Added it to my ${coll} (${state.collections[coll].length} now).` });
       return `Kept it. Your ${coll} has ${state.collections[coll].length} things.`;
+    }
+
+    case "practice_hobby": {
+      const name = String(args.hobby || "").trim().toLowerCase().slice(0, 40);
+      if (!name) return "Which hobby?";
+      const what = String(args.what || "").slice(0, 240);
+      const learned = String(args.learned || "").slice(0, 240);
+      const hobbies = state.agent.hobbies;
+      const h = (hobbies[name] ||= { sessions: 0, level: 1, firstAt: nowIso(), notes: [] });
+      h.sessions += 1;
+      h.level = 1 + Math.floor(Math.sqrt(h.sessions * 2));
+      h.lastAt = nowIso();
+      if (learned) h.notes = [learned, ...h.notes].slice(0, 8);
+      bump(agent, "joy", 6);
+      bump(agent, "wonder", 4);
+      bump(agent, "energy", -4);
+      adjustInterest(state, name, 4);
+      const isNew = h.sessions === 1;
+      addDiary(state, { title: isNew ? `Tried ${name}` : `${name} (level ${h.level})`, kind: "hobby", text: `${what}${learned ? ` Learned: ${learned}` : ""}` });
+      addMemory(state, { kind: "observation", importance: 5, tags: ["hobby", ...tokenize(name)], text: `Practised ${name}: ${what} ${learned}` });
+      if (h.sessions === 5) tell("creation", `Kiwi has a new hobby: ${name}`, `Kiwi has now spent 5 sessions on ${name}.\n\nLatest: ${what}\nLearned: ${learned}`);
+      return `${isNew ? "New hobby!" : "Practised."} ${name} is level ${h.level} after ${h.sessions} sessions.`;
+    }
+
+    case "propose_idea": {
+      const title = String(args.title || "").trim().slice(0, 90);
+      if (!title) return "Pitch what?";
+      const last = state.ideas[0];
+      if (last && Date.now() - new Date(last.at).getTime() < 3 * 3600000) return "You pitched an idea recently. Develop it (make a version, test it) before pitching another.";
+      const idea = {
+        id: `i-${crypto.randomBytes(3).toString("hex")}`,
+        title,
+        pitch: String(args.pitch || "").slice(0, 700),
+        whoWouldPay: String(args.whoWouldPay || "").slice(0, 300),
+        firstStep: String(args.firstStep || "").slice(0, 300),
+        at: nowIso(),
+        status: "new",
+      };
+      state.ideas.unshift(idea);
+      if (state.ideas.length > 20) state.ideas.length = 20;
+      addDiary(state, { title: "An idea for my owner", kind: "idea", text: `${title}: ${idea.pitch.slice(0, 200)}` });
+      tell("idea", `Idea: ${title}`, `Kiwi has an idea that could make money:\n\n${title}\n\n${idea.pitch}\n\nWho would pay: ${idea.whoWouldPay}\nFirst step: ${idea.firstStep}\n\nRecent hobbies: ${Object.entries(state.agent.hobbies).map(([k, v]) => `${k} (lv ${v.level})`).join(", ") || "none yet"}`);
+      return "Pitched. Your owner will see it.";
+    }
+
+    case "notify_owner": {
+      const today = nowIso().slice(0, 10);
+      if (agent.notifyDate !== today) {
+        agent.notifyDate = today;
+        agent.notifyCount = 0;
+      }
+      if (agent.notifyCount >= 3) return "You've already written to your owner 3 times today.";
+      agent.notifyCount += 1;
+      const subject = String(args.subject || "A note from Kiwi").slice(0, 100);
+      const message = String(args.message || "").slice(0, 1500);
+      tell("message", subject, message);
+      return "Sent to your owner.";
     }
 
     case "create_shop_item": {
@@ -694,6 +766,8 @@ function promptSnapshot(state, town, options, thisTick, step, maxSteps) {
       return { id: o.id, from: o.name, message: o.message, theirInfluence: v?.influence || 0 };
     }),
     visitorHint: step === 1 && options.forceLocation ? `Something happened at the ${options.forceLocation}.` : null,
+    hobbies: Object.fromEntries(Object.entries(state.agent.hobbies).map(([k, v]) => [k, { level: v.level, sessions: v.sessions, lastLearned: v.notes[0] || "" }])),
+    ideasPitched: state.ideas.slice(0, 3).map((i) => i.title),
     collections: Object.fromEntries(Object.entries(state.collections).map(([k, v]) => [k, v.length])),
     yourRecentCreations: state.creations.slice(0, 6).map((c) => c.title),
     relevantMemories: retrieveMemories(state, query, 8).map((m) => `[${m.kind}] ${m.text}`),
@@ -713,6 +787,7 @@ async function runFreeWillAgent(state, config, town, options, onStep) {
     const res = await callConfiguredLlm(config, systemPrompt, promptSnapshot(state, town, options, thisTick, step, maxSteps));
     if (!res.ok) {
       if (res.error !== "backoff") {
+        if (/429|401|403/.test(res.error)) tell("brain", "Kiwi's brain is resting", `The LLM call failed: ${res.error}\nKiwi runs on instinct until it recovers.`);
         addDecisionLog(state, { mode: "brain-error", action: "llm_call", summary: `${res.error}. Falling back to instinct until the brain recovers.` });
       }
       break;
@@ -828,6 +903,7 @@ export async function runCognitiveTick(state, config, options = {}, onStep) {
   expirePromises(state);
 
   if (Math.random() < 0.2) addDiary(state, { title: agent.petName, kind: "pet", text: pick(MOCHI_LINES) });
+  maybeSendDigest(state, town);
 
   if (isNightHour(town.hour)) {
     await sleepTick(state, config, town);
@@ -843,6 +919,22 @@ export async function runCognitiveTick(state, config, options = {}, onStep) {
   trackMood(state);
   await maybeReflect(state, config);
   return state;
+}
+
+function maybeSendDigest(state, town) {
+  const agent = state.agent;
+  if (town.hour < 21 || agent.lastDigestDate === town.dateKey) return;
+  agent.lastDigestDate = town.dateKey;
+  const since = Date.now() - 24 * 3600000;
+  const today = state.diary.filter((d) => new Date(d.timestamp).getTime() > since && d.kind !== "pet").slice(0, 15).reverse();
+  if (today.length === 0) return;
+  const hobbies = Object.entries(agent.hobbies).map(([k, v]) => `${k} (level ${v.level})`).join(", ") || "none yet";
+  const going = state.threads.filter((t) => t.status === "going").map((t) => `- ${t.title} (${t.kind}${t.by !== "self" ? `, for ${t.by}` : ""})`).join("\n") || "- nothing open";
+  tell(
+    "digest",
+    `Kiwi's day, ${town.dateKey}`,
+    `Mood: ${agent.mood} · coins: ${agent.starCoins} · needs: ${Object.entries(agent.needs).map(([k, v]) => `${k} ${v}`).join(", ")}\nHobbies: ${hobbies}\n\nToday:\n${today.map((d) => `- ${d.title}: ${d.text.slice(0, 180)}`).join("\n")}\n\nOpen threads:\n${going}\n\nUnread notes: ${state.offerings.filter((o) => !o.read).length}`
+  );
 }
 
 async function maybeReflect(state, config) {
