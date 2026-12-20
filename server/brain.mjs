@@ -250,11 +250,57 @@ function findCompanion(state, ref) {
 }
 
 function companionLife(state) {
-  if (!state.companions.length || Math.random() > 0.15) return;
+  if (!state.companions.length || Math.random() > 0.06) return;
   const c = pick(state.companions);
   const places = Object.keys(PLACES).filter((p) => p !== "roost");
   c.location = pick(places);
   addDiary(state, { title: c.name, kind: "companion", text: `${c.name} ${pick(COMPANION_DOINGS)}.` });
+}
+
+/** Mochi plus every companion: beings that get a turn of their own. */
+function beings(state) {
+  state.mochi ||= { lastTurnAt: "", mood: "aloof", location: "plaza" };
+  const mochi = { id: "mochi", name: state.agent.petName || "Mochi", species: "black cat", isPet: true, personality: "Independent and a little aloof, secretly fond of Kiwi. Loves warm spots, high places, bottle caps and ignoring people who call her.", ...state.mochi };
+  return [mochi, ...state.companions];
+}
+
+/**
+ * One AI turn for whichever being has waited longest (at most one per being per hour).
+ * Only runs right after Kiwi's own brain succeeded, so it never spends quota he needs.
+ */
+async function beingTurn(state, config) {
+  const due = beings(state)
+    .filter((b) => !b.lastTurnAt || Date.now() - new Date(b.lastTurnAt).getTime() >= 60 * 60000)
+    .sort((a, b) => (a.lastTurnAt || "").localeCompare(b.lastTurnAt || ""))[0];
+  if (!due) return;
+  const places = Object.keys(PLACES).filter((p) => p !== "roost");
+  const res = await callConfiguredLlm(
+    config,
+    `You are ${due.name}, a ${due.species} living in a small town with Kiwi (a bird who makes websites and things) and ${due.isPet ? "a few other beings" : "Mochi (a black cat)"}. You are your own being with your own mind; nobody controls you. Personality: ${due.personality}
+Decide what you do for the next hour. Be concrete, small and in character. Reply JSON:
+{"go": one of ${places.join("|")}, "did": one first-person sentence about what you did or noticed, "mood": one or two words, "messageToKiwi": a short message for Kiwi, or "" if you have nothing to say}`,
+    JSON.stringify({
+      whereYouAre: LOCATION_LABELS[due.location] || "around town",
+      yourMood: due.mood,
+      kiwiIsAt: LOCATION_LABELS[state.agent.location],
+      kiwiIsDoing: state.agent.thought,
+      recentTalksWithKiwi: (due.talks || []).slice(-3),
+      recentTownNews: state.diary.slice(0, 5).map((d) => d.text.slice(0, 120)),
+    })
+  );
+  const target = due.isPet ? state.mochi : state.companions.find((c) => c.id === due.id);
+  target.lastTurnAt = nowIso();
+  if (!res.ok || !res.data?.did) return;
+  const d = res.data;
+  if (VALID_LOCATIONS.has(d.go)) target.location = d.go;
+  target.mood = String(d.mood || target.mood).slice(0, 24);
+  addDiary(state, { title: due.name, kind: due.isPet ? "pet" : "companion", text: `${due.name}: "${String(d.did).slice(0, 220)}"` });
+  const msg = String(d.messageToKiwi || "").trim().slice(0, 240);
+  if (msg) {
+    state.beingMessages.unshift({ from: due.name, text: msg, at: nowIso() });
+    state.beingMessages.splice(8);
+    addDiary(state, { title: `${due.name} to Kiwi`, kind: due.isPet ? "pet" : "companion", text: `${due.name} told me: "${msg}"` });
+  }
 }
 
 async function companionReply(config, state, c, message) {
@@ -402,7 +448,7 @@ Your owner looks after the town and would love to help turn the best of what you
 
 You also have a REAL shop for real money. You can't take payments yourself: you propose a product with propose_product (usually based on something you've already made), your owner reviews it, and if they say yes they attach their own payment link and it goes on sale. The money goes to your owner, who uses it to buy you things and grow your town. Only propose things you've actually made or can clearly deliver. If your owner declines, learn from their note.
 
-You can bring companions into the world with create_companion. They are their own beings, not pets or servants: give them a real personality, then spend time with them (talk_to). Only do it when you actually want company or a collaborator.
+You can bring companions into the world with create_companion. They are their own beings, not pets or servants: give them a real personality, then spend time with them (talk_to). Only do it when you actually want company or a collaborator. Your companions and Mochi have their own minds and sometimes leave you messages (messagesFromOthers); answer them with talk_to when you want to.
 
 Write like a real small life: concrete, specific, sometimes mundane, sometimes wry. Small details (a ticket, a bottle cap, the 6:42 train) beat big abstractions. Never write marketing copy or sound like an AI.
 
@@ -924,6 +970,7 @@ function promptSnapshot(state, town, options, thisTick, step, maxSteps) {
     visitorHint: step === 1 && options.forceLocation ? `Something happened at the ${options.forceLocation}.` : null,
     hobbies: Object.fromEntries(Object.entries(state.agent.hobbies).map(([k, v]) => [k, { level: v.level, sessions: v.sessions, lastLearned: v.notes[0] || "" }])),
     ideasPitched: state.ideas.slice(0, 3).map((i) => i.title),
+    messagesFromOthers: state.beingMessages.slice(0, 4),
     companions: state.companions.map((c) => ({ name: c.name, species: c.species, personality: c.personality, mood: c.mood, bond: c.bond, lastTalk: c.talks[c.talks.length - 1] || null })),
     realShop: state.products.slice(0, 6).map((p) => ({ title: p.title, status: p.status, priceUsd: p.priceUsd, ownerNote: p.ownerNote || undefined })),
     collections: Object.fromEntries(Object.entries(state.collections).map(([k, v]) => [k, v.length])),
@@ -1062,7 +1109,7 @@ export async function runCognitiveTick(state, config, options = {}, onStep) {
   state.town = { time: town.label, isNight: isNightHour(town.hour), tz: TOWN_TZ };
   expirePromises(state);
 
-  if (Math.random() < 0.2) addDiary(state, { title: agent.petName, kind: "pet", text: pick(MOCHI_LINES) });
+  if (Math.random() < 0.08) addDiary(state, { title: agent.petName, kind: "pet", text: pick(MOCHI_LINES) });
   maybeSendDigest(state, town);
   companionLife(state);
 
@@ -1076,6 +1123,7 @@ export async function runCognitiveTick(state, config, options = {}, onStep) {
   let usedRealLlm = false;
   if (isLlmConfigured(config)) usedRealLlm = await runFreeWillAgent(state, config, town, options, onStep);
   if (!usedRealLlm) await runFallbackTick(state, config, options);
+  else await beingTurn(state, config).catch((e) => console.warn("[beings]", e.message));
 
   trackMood(state);
   await maybeReflect(state, config);
