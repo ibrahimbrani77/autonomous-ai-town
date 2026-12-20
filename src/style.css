@@ -927,3 +927,5 @@ body {
 .owner-gift input { min-width: 0; flex: 1; border: 1px solid rgba(255,255,255,.14); background: rgba(15,23,42,.85); color: #f8fafc; border-radius: 8px; padding: 6px 8px; font-size: 12px; }
 .owner-gift input[type="number"] { flex: 0 0 72px; }
 .buy-btn { display: inline-block; margin-top: 8px; padding: 6px 12px; text-decoration: none; }
+.build-check { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.dock-btn.custom-place { color: #fcd34d; }

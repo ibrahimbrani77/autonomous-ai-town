@@ -338,7 +338,7 @@ async function handleRequest(req, res) {
         const form = await readRequestForm(req);
         const bad = verifyReview(form);
         if (bad) return sendHtml(res, 403, resultPage(bad, false));
-        const result = applyDecision(form.k, form.id, form.decision, { paymentLink: form.paymentLink, note: form.note });
+        const result = applyDecision(form.k, form.id, form.decision, { paymentLink: form.paymentLink, note: form.note, build: form.build === "1" });
         return sendHtml(res, result.ok ? 200 : 400, resultPage(result.message, result.ok));
       } catch (err) {
         return sendHtml(res, 400, resultPage(err.message, false));
@@ -355,6 +355,7 @@ async function handleRequest(req, res) {
       const result = applyDecision(legacy ? "want" : body.kind, body.id, legacy ? "approve" : body.decision, {
         paymentLink: body.paymentLink,
         note: body.message ?? body.note,
+        build: body.build === true,
       });
       return sendJson(res, result.ok ? 200 : 400, result.ok ? { message: result.message } : { error: result.message });
     } catch (err) {

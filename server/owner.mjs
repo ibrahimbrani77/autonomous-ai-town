@@ -7,6 +7,7 @@
  */
 import crypto from "node:crypto";
 import { publicUrl } from "./notify.mjs";
+import { addPlace } from "./places.mjs";
 
 const LINK_TTL_MS = 7 * 24 * 3600000;
 let ownerSecret = "";
@@ -81,7 +82,7 @@ const joy = (state, d) => {
 };
 
 /** One decision path for everything Kiwi asks the owner for. Returns { ok, message }. */
-export function decide(state, kind, id, decision, { paymentLink = "", note = "" } = {}) {
+export function decide(state, kind, id, decision, { paymentLink = "", note = "", build = false } = {}) {
   const item = findPending(state, kind, id);
   if (!item) return { ok: false, message: "Not found." };
   if (!isPending(kind, item)) return { ok: false, message: "This was already decided." };
@@ -114,6 +115,10 @@ export function decide(state, kind, id, decision, { paymentLink = "", note = "" 
     joy(state, 15);
     state.agent.thought = `They added ${item.thing}! I have to go see.`;
     diary(state, "A wish came true", "want", `I asked for ${item.thing}. I was told: "${told}"`);
+    if (build) {
+      const place = addPlace(state, { name: item.thing.replace(/^(a|an|the)\s+/i, ""), kind: "other", note: item.why, why: "I wished for it and my owner built it.", by: "owner" });
+      if (typeof place !== "string") item.placeId = place.id;
+    }
     memory(state, 8, ["want", "granted"], `My wish came true: ${item.thing}. I was told: ${told}`);
   } else {
     Object.assign(item, { status: "declined", told: ownerNote || "Not right now.", toldAt: now });
@@ -121,7 +126,7 @@ export function decide(state, kind, id, decision, { paymentLink = "", note = "" 
     diary(state, "Not this time", "want", `I asked for ${item.thing}, but the answer was no.${ownerNote ? ` "${ownerNote}"` : ""}`);
     memory(state, 6, ["want", "declined"], `My wish for ${item.thing} was declined.${ownerNote ? ` ${ownerNote}` : ""}`);
   }
-  return { ok: true, message: approve ? "Granted." : "Declined." };
+  return { ok: true, message: approve ? (item.placeId ? "Granted and built in the town." : "Granted.") : "Declined." };
 }
 
 const esc = (s) =>
@@ -151,7 +156,8 @@ export function reviewPage(state, q) {
          ${item.basedOnUrl ? `<p><a style="color:#7dd3fc" href="${esc(publicUrl(item.basedOnUrl))}" target="_blank" rel="noopener noreferrer">See what it's based on</a></p>` : ""}
          <label for="pl">Your payment link (required to approve)</label>
          <input id="pl" name="paymentLink" type="url" placeholder="https://buy.stripe.com/… or Gumroad / Ko-fi link">`
-      : `<h1>${esc(item.thing)}</h1><p class="muted">Kiwi wishes the town had this</p><p>${esc(item.why)}</p>`;
+      : `<h1>${esc(item.thing)}</h1><p class="muted">Kiwi wishes the town had this</p><p>${esc(item.why)}</p>
+         <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="build" value="1" checked style="width:auto"> Add it to the 3D town as a new place</label>`;
   return page(
     "Kiwi · review",
     `<form class="card" method="post" action="/owner/review">${hidden}${details}

@@ -13,6 +13,7 @@ const MIN_GAP_MIN = {
   creation: 20,
   idea: 60,
   product: 30,
+  world: 30,
   want: 60,
   promise: 30,
   sale: 10,

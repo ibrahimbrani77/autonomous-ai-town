@@ -24,6 +24,7 @@ import {
   BuiltTown,
   InteractiveMetadata,
   LandmarkId,
+  addCustomPlace,
   buildPreviewTown,
 } from "../world/TownBuilder";
 
@@ -80,6 +81,7 @@ export class AutonomousTownPreviewScene implements GameScene {
   private skyFill!: HemisphericLight;
   private moonLight!: DirectionalLight;
   private town!: BuiltTown;
+  private shadows!: ShadowGenerator;
   private agent!: AutonomousAgentPreview;
   private overlay!: PreviewOverlay;
   private glowLayer!: GlowLayer;
@@ -157,6 +159,7 @@ export class AutonomousTownPreviewScene implements GameScene {
 
     this.createMoonAndStars();
     this.town = buildPreviewTown(this.scene, shadows);
+    this.shadows = shadows;
     this.agent = new AutonomousAgentPreview(this.scene, shadows, this.town.landmarks);
 
     this.overlay = new PreviewOverlay({
@@ -287,6 +290,7 @@ export class AutonomousTownPreviewScene implements GameScene {
   }
 
   private applyServerState(state: WorldState, config?: BrainConfigPublic): void {
+    for (const place of state.places || []) addCustomPlace(this.scene, this.town, this.shadows, place);
     this.agent.syncFromServer(state.agent.location, state.agent.thought);
     this.overlay.syncWorldState(state, config);
   }
@@ -351,12 +355,11 @@ export class AutonomousTownPreviewScene implements GameScene {
           case "plaza":
             this.cycleSkyMood();
             break;
-          case "cafe":
-          case "library":
-          case "station":
-          case "roost":
-            this.focusLandmark(meta.interactive);
-            this.overlay.highlightLandmark(meta.interactive);
+          default:
+            if (this.town.landmarks[meta.interactive]) {
+              this.focusLandmark(meta.interactive);
+              this.overlay.highlightLandmark(meta.interactive);
+            }
             break;
         }
       }

@@ -4,6 +4,7 @@ import { callConfiguredLlm, getLlmHealth, isLlmConfigured } from "./llm.mjs";
 import { readWikipediaArticle, searchWebForAgent } from "./web.mjs";
 import { notifyOwner, publicUrl } from "./notify.mjs";
 import { reviewLink } from "./owner.mjs";
+import { BUILD_COST, PLACE_KINDS, addPlace } from "./places.mjs";
 
 function tell(kind, subject, text) {
   void notifyOwner(kind, subject, text);
@@ -29,6 +30,16 @@ export const PLACES = {
 };
 const LOCATION_LABELS = Object.fromEntries(Object.entries(PLACES).map(([k, v]) => [k, v.label]));
 const VALID_LOCATIONS = new Set(Object.keys(PLACES));
+
+/** Merge the places Kiwi (or his owner) added into the known town. */
+export function registerCustomPlaces(state) {
+  for (const p of state.places || []) {
+    if (PLACES[p.id]) continue;
+    PLACES[p.id] = { label: p.name, note: `${p.note || p.kind} (you built this)` };
+    LOCATION_LABELS[p.id] = p.name;
+    VALID_LOCATIONS.add(p.id);
+  }
+}
 
 const NEED_KEYS = ["fullness", "energy", "wonder", "joy", "calm"];
 const DECAY_PER_HOUR = { fullness: 10, energy: 7, wonder: 9, joy: 5, calm: 4 };
@@ -372,6 +383,7 @@ Tools (pick exactly ONE per step):
 - practice_hobby {"hobby": string, "what": string, "learned": string}  — spend time on a hobby: what you did and one concrete thing you learned.
 - propose_idea {"title": string, "pitch": string, "whoWouldPay": string, "firstStep": string}  — pitch your owner a way to make money or build something real. It gets emailed to them. Rare and only when it's good.
 - propose_product {"title": string, "description": string, "priceUsd": number, "basedOn": "title of one of your creations, or empty", "why": string}  — ask your owner to put something in your real shop. They must approve it first.
+- build_place {"name": string, "kind": one of ${PLACE_KINDS.join("|")}, "purpose": string, "why": string}  — spend ${BUILD_COST} of your own coins to build a new place in town. It's yours to decide; build what your life actually needs.
 - notify_owner {"subject": string, "message": string}  — email your owner directly about something that really matters (max 3 a day).
 - create_shop_item {"itemName": string, "price": 2-25, "description": string}
 - remember {"text": string, "importance": 1-10}
@@ -713,6 +725,23 @@ async function executeTool(state, config, action, args) {
       return "Proposed. Your owner will decide; you'll hear back.";
     }
 
+    case "build_place": {
+      if (agent.starCoins < BUILD_COST) return `Building costs ${BUILD_COST} coins; you have ${agent.starCoins}. Save up, sell something, or wish_for it instead.`;
+      const built = addPlace(state, { name: args.name, kind: args.kind, note: args.purpose, why: args.why, by: "kiwi" });
+      if (typeof built === "string") return built;
+      agent.starCoins -= BUILD_COST;
+      registerCustomPlaces(state);
+      walk(agent, built.id);
+      agent.state = "Building";
+      bump(agent, "joy", 20);
+      bump(agent, "energy", -15);
+      addDiary(state, { title: `Built ${built.name}`, kind: "world", text: `I spent ${BUILD_COST} coins and built ${built.name}. ${built.why}` });
+      addMemory(state, { kind: "creation", importance: 9, tags: ["built", built.kind], text: `I built ${built.name} (${built.kind}): ${built.note}. Why: ${built.why}` });
+      setLatestChange(state, `Built ${built.name}`);
+      tell("world", `Kiwi built ${built.name}`, `Kiwi spent ${BUILD_COST} Star Coins and added a new place to the town: ${built.name} (${built.kind}).\n\n${built.note}\nWhy: ${built.why}`);
+      return `${built.name} is built (place id "${built.id}"). You can walk_to it. ${agent.starCoins} coins left.`;
+    }
+
     case "notify_owner": {
       const today = nowIso().slice(0, 10);
       if (agent.notifyDate !== today) {
@@ -931,6 +960,7 @@ async function runFallbackTick(state, config, options = {}) {
 
 export async function runCognitiveTick(state, config, options = {}, onStep) {
   const agent = state.agent;
+  registerCustomPlaces(state);
   const town = townParts();
   applyTimeDecay(agent);
   agent.tickCount += 1;

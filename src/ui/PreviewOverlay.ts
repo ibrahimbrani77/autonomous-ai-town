@@ -94,6 +94,7 @@ export class PreviewOverlay {
   private lastState: WorldState | null = null;
   private readonly studio: CreationsStudio;
   private readonly landmarkButtons: HTMLButtonElement[];
+  private readonly callbacks: PreviewOverlayCallbacks;
 
   private readonly providerSelect: HTMLSelectElement;
   private readonly modelInput: HTMLInputElement;
@@ -108,6 +109,7 @@ export class PreviewOverlay {
   private isSidebarOpen = false;
 
   constructor(callbacks: PreviewOverlayCallbacks) {
+    this.callbacks = callbacks;
     this.root = document.createElement("div");
     this.root.className = "preview-hud";
 
@@ -335,7 +337,14 @@ export class PreviewOverlay {
       btn.disabled = true;
       const r = await callbacks.onOwnerAction(
         "/api/owner/decide",
-        { kind: card.dataset.kind, id: card.dataset.id, decision: btn.dataset.decide, paymentLink: link, note },
+        {
+          kind: card.dataset.kind,
+          id: card.dataset.id,
+          decision: btn.dataset.decide,
+          paymentLink: link,
+          note,
+          build: card.querySelector<HTMLInputElement>("[data-role='build']")?.checked === true,
+        },
         ownerToken()
       );
       btn.disabled = false;
@@ -510,7 +519,8 @@ export class PreviewOverlay {
   public syncWorldState(state: WorldState, config?: BrainConfigPublic): void {
     this.stateBadge.textContent = state.agent.state;
     this.locationLabel.textContent =
-      LOCATION_LABELS[state.agent.location] || state.agent.location;
+      LOCATION_LABELS[state.agent.location] || (state.places || []).find((p) => p.id === state.agent.location)?.name || state.agent.location;
+    this.syncPlaceButtons(state);
     this.coinsBadge.textContent = `✦ ${state.agent.starCoins}`;
     this.thoughtText.textContent = `"${state.agent.thought}"`;
     this.thoughtText.title = `Goal: ${state.agent.goal}${state.agent.plan ? `\nPlan: ${state.agent.plan}` : ""}`;
@@ -663,6 +673,24 @@ export class PreviewOverlay {
     }
   }
 
+  private syncPlaceButtons(state: WorldState): void {
+    const dock = this.root.querySelector<HTMLElement>(".bottom-dock")!;
+    const anchor = dock.querySelector('[data-action="sky-mood"]')!.previousElementSibling!;
+    for (const place of state.places || []) {
+      if (this.landmarkButtons.some((b) => b.dataset.focus === place.id)) continue;
+      const btn = el("button", "dock-btn custom-place", place.name);
+      btn.type = "button";
+      btn.dataset.focus = place.id;
+      btn.addEventListener("click", () => {
+        this.highlightLandmark(place.id);
+        this.callbacks.onToggleFollow(false);
+        this.callbacks.onFocusLandmark(place.id);
+      });
+      dock.insertBefore(btn, anchor);
+      this.landmarkButtons.push(btn);
+    }
+  }
+
   private renderOwner(state: WorldState): void {
     const box = this.ownerBox;
     box.innerHTML = "";
@@ -708,7 +736,13 @@ export class PreviewOverlay {
       card.dataset.id = w.id;
       card.append(el("div", "diary-entry-meta", "wishes for"), el("div", "diary-entry-text", w.thing));
       if (w.why) card.append(el("div", "decision-reasoning", w.why));
-      card.append(noteInput(), buttons());
+      const buildLabel = el("label", "hint build-check");
+      const build = el("input", "");
+      build.type = "checkbox";
+      build.checked = true;
+      build.dataset.role = "build";
+      buildLabel.append(build, document.createTextNode(" build it as a place in town"));
+      card.append(buildLabel, noteInput(), buttons());
       box.append(card);
     }
   }
@@ -757,6 +791,17 @@ export class PreviewOverlay {
       for (const st of t.steps.slice(-6)) steps.append(el("li", "", `${timeOf(st.at)} · ${st.text}`));
       card.append(steps);
       threadSec.append(card);
+    }
+
+    const places = state.places || [];
+    if (places.length) {
+      const placeSec = section("Places Kiwi added");
+      for (const p of places) {
+        const card = el("div", "diary-entry");
+        card.append(el("div", "diary-entry-meta", `${p.kind} · ${p.by === "owner" ? "a wish you granted" : "built with his coins"}`), el("div", "diary-entry-text", p.name));
+        if (p.why) card.append(el("div", "decision-reasoning", p.why));
+        placeSec.append(card);
+      }
     }
 
     const hobbySec = section("Hobbies");

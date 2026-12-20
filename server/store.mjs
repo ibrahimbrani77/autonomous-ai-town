@@ -140,7 +140,7 @@ export function migrateState(st) {
   if (!a.hobbies || typeof a.hobbies !== "object") a.hobbies = {};
   a.lastDigestDate ??= "";
   a.notifyCount ??= 0;
-  for (const key of ["decisionLog", "threads", "wants", "ideas", "products", "offerings", "diary", "memories", "creations", "shopItems"]) {
+  for (const key of ["decisionLog", "threads", "wants", "ideas", "products", "places", "offerings", "diary", "memories", "creations", "shopItems"]) {
     if (!Array.isArray(st[key])) st[key] = [];
   }
   if (!st.visitors || typeof st.visitors !== "object") st.visitors = {};

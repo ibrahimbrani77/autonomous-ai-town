@@ -11,7 +11,9 @@ import {
   Vector3,
 } from "@babylonjs/core";
 
+/** Core places plus any place Kiwi builds at runtime (ids like "pl-1a2b3c"). */
 export type LandmarkId =
+  | (string & {})
   | "plaza"
   | "workshop"
   | "shop"
@@ -314,6 +316,64 @@ function addSimpleBuilding(
     shadows.addShadowCaster(mesh);
   }
   return root;
+}
+
+export interface CustomPlace {
+  id: string;
+  name: string;
+  kind: string;
+  slot: number;
+}
+
+/** Free plots on the plateau, clear of the core buildings and the station track. */
+const PLACE_SLOTS: Array<[number, number]> = [
+  [6, -11.2],
+  [-6, -11.2],
+  [-12.6, -5.8],
+  [-12.4, 5.6],
+  [5, 11.8],
+  [9.2, 11.4],
+  [-11.6, -9.2],
+  [9.8, -9.8],
+];
+
+const KIND_STYLE: Record<string, { wall: Color3; roof: Color3; sign: Color3 }> = {
+  garden: { wall: new Color3(0.55, 0.7, 0.45), roof: new Color3(0.25, 0.45, 0.28), sign: new Color3(0.5, 0.95, 0.5) },
+  studio: { wall: new Color3(0.86, 0.8, 0.7), roof: new Color3(0.55, 0.3, 0.5), sign: new Color3(0.95, 0.5, 0.85) },
+  gallery: { wall: new Color3(0.92, 0.9, 0.86), roof: new Color3(0.3, 0.32, 0.4), sign: new Color3(0.95, 0.85, 0.4) },
+  bandstand: { wall: new Color3(0.9, 0.85, 0.72), roof: new Color3(0.7, 0.25, 0.25), sign: new Color3(1, 0.6, 0.3) },
+  observatory: { wall: new Color3(0.7, 0.72, 0.8), roof: new Color3(0.2, 0.25, 0.45), sign: new Color3(0.5, 0.7, 1) },
+};
+const DEFAULT_STYLE = { wall: new Color3(0.82, 0.76, 0.66), roof: new Color3(0.45, 0.32, 0.25), sign: new Color3(0.4, 0.85, 0.95) };
+
+/** Adds a place Kiwi built. Safe to call repeatedly; existing places are skipped. */
+export function addCustomPlace(scene: Scene, town: BuiltTown, shadows: ShadowGenerator, place: CustomPlace): boolean {
+  if (town.landmarks[place.id]) return false;
+  const slot = PLACE_SLOTS[place.slot];
+  if (!slot) return false;
+  const style = KIND_STYLE[place.kind] || DEFAULT_STYLE;
+  const pos = new Vector3(slot[0], 0, slot[1]);
+  const building = addSimpleBuilding(scene, town.root, shadows, {
+    name: `place-${place.id}`,
+    position: pos,
+    width: 3,
+    depth: 2.6,
+    height: 2.1,
+    wallMat: makePbr(scene, `${place.id}-wall`, style.wall, 0.85, 0.03),
+    roofMat: makePbr(scene, `${place.id}-roof`, style.roof, 0.7, 0.05),
+    trimMat: makePbr(scene, `${place.id}-trim`, new Color3(0.35, 0.25, 0.18), 0.8, 0.02),
+    glowMat: makePbr(scene, `${place.id}-glow`, new Color3(1, 0.82, 0.5), 0.3, 0, new Color3(1, 0.7, 0.35)),
+    signMat: makePbr(scene, `${place.id}-sign`, style.sign, 0.3, 0, style.sign.scale(0.8)),
+  });
+  tagInteractive(building, place.id, `${place.name} · built in Kiwi's town`);
+  const len = pos.length();
+  town.landmarks[place.id] = {
+    id: place.id,
+    label: place.name,
+    standPosition: pos.scale((len - 2.5) / len).add(new Vector3(0, 0.05, 0)),
+    lookAt: pos.add(new Vector3(0, 1.1, 0)),
+  };
+  return true;
 }
 
 export function buildPreviewTown(
