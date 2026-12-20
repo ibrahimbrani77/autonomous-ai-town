@@ -65,7 +65,7 @@ function checkRateLimit(req, bucket, maxHits = 8, windowMs = 60000) {
 }
 
 function publicConfig() {
-  return { ...sanitizePublicConfig(brainConfig), brainHealth: getLlmHealth(), emailAlerts: notifyConfigured(), memory: persistStatus() };
+  return { ...sanitizePublicConfig(brainConfig), brainHealth: getLlmHealth(), emailAlerts: notifyConfigured(), memory: persistStatus(), uptime };
 }
 
 function broadcastState() {
@@ -126,6 +126,8 @@ function adminDenied(req) {
   const b = Buffer.from(token);
   return a.length === b.length && crypto.timingSafeEqual(a, b) ? null : "Invalid or missing admin token.";
 }
+
+const uptime = { bootedAt: new Date().toISOString(), pings: 0, lastPingAt: null, lastPinger: "" };
 
 function sendJson(res, statusCode, body) {
   res.writeHead(statusCode, {
@@ -324,6 +326,11 @@ async function handleRequest(req, res) {
   }
 
   if (req.method === "GET" && pathname === "/healthz") {
+    const agent = String(req.headers["user-agent"] || "unknown").slice(0, 60);
+    uptime.pings += 1;
+    uptime.lastPingAt = new Date().toISOString();
+    uptime.lastPinger = agent;
+    console.log(`[healthz] ping #${uptime.pings} from ${agent}`);
     res.writeHead(200, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
     return res.end("ok");
   }
