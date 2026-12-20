@@ -240,6 +240,37 @@ function parseJsonSafe(raw) {
   }
 }
 
+/**
+ * Picks the newest general-purpose Gemini Flash model this key can call.
+ * Prefers stable over preview, and full Flash over Flash-Lite.
+ */
+export async function resolveGeminiModel(apiKey, fetchImpl = fetch) {
+  try {
+    const res = await fetchImpl("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", {
+      headers: { "x-goog-api-key": apiKey },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const score = (name) => {
+      const [, major, minor] = name.match(/^gemini-(\d+)\.?(\d*)/) || [];
+      return (
+        Number(major) * 1000 +
+        Number(minor || 0) * 10 -
+        (name.includes("lite") ? 3 : 0) -
+        (name.includes("preview") ? 15 : 0)
+      );
+    };
+    const names = (data.models || [])
+      .filter((m) => (m.supportedGenerationMethods || []).includes("generateContent"))
+      .map((m) => String(m.name || "").replace(/^models\//, ""))
+      .filter((n) => /^gemini-\d+(\.\d+)?-flash/.test(n) && !/(image|tts|audio|live|exp|embedding)/.test(n))
+      .sort((a, b) => score(b) - score(a));
+    return names[0] || null;
+  } catch {
+    return null;
+  }
+}
+
 async function failFromResponse(provider, res) {
   // Log the provider's body on the server only; it can echo partial keys.
   const body = await res.text().catch(() => "");
@@ -282,10 +313,8 @@ async function callConfiguredLlm(config, systemPrompt, userPrompt, timeoutMs = 4
       if (!res.ok) await failFromResponse("ollama", res);
       text = (await res.json()).response;
     } else if (config.provider === "gemini") {
-      const model = config.model || "gemini-2.5-flash";
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-        {
+      const geminiRequest = (model) =>
+        fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
           method: "POST",
           signal: controller.signal,
           headers: { "Content-Type": "application/json", "x-goog-api-key": config.apiKey },
@@ -294,8 +323,17 @@ async function callConfiguredLlm(config, systemPrompt, userPrompt, timeoutMs = 4
             contents: [{ role: "user", parts: [{ text: userPrompt }] }],
             generationConfig: { responseMimeType: "application/json", temperature: 1.0 },
           }),
+        });
+      let res = await geminiRequest(config.model || "gemini-2.5-flash");
+      if (res.status === 404) {
+        // Model retired or renamed: ask the API which models this key can use and switch.
+        const replacement = await resolveGeminiModel(config.apiKey);
+        if (replacement && replacement !== config.model) {
+          console.log(`[brain] gemini model "${config.model}" unavailable; switching to "${replacement}"`);
+          config.model = replacement;
+          res = await geminiRequest(replacement);
         }
-      );
+      }
       if (!res.ok) await failFromResponse("gemini", res);
       const data = await res.json();
       text = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
