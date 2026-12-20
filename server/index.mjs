@@ -325,7 +325,7 @@ async function handleRequest(req, res) {
     }
   }
 
-  if (req.method === "GET" && pathname === "/healthz") {
+  if ((req.method === "GET" || req.method === "HEAD") && pathname === "/healthz") {
     const agent = String(req.headers["user-agent"] || "unknown").slice(0, 60);
     uptime.pings += 1;
     uptime.lastPingAt = new Date().toISOString();
