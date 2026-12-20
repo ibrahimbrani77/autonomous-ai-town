@@ -376,6 +376,7 @@ export class PreviewOverlay {
       LOCATION_LABELS[state.agent.location] || state.agent.location;
     this.coinsBadge.textContent = `✦ ${state.agent.starCoins}`;
     this.thoughtText.textContent = `"${state.agent.thought}"`;
+    this.thoughtText.title = `Goal: ${state.agent.goal}${state.agent.plan ? `\nPlan: ${state.agent.plan}` : ""}`;
     this.badgeCount.textContent = String(state.diary.length);
 
     this.studio.syncState(state);
@@ -432,16 +433,24 @@ export class PreviewOverlay {
 
     // Render autonomous decision trace
     this.decisionsBox.innerHTML = "";
-    for (const dec of (state.decisionLog || []).slice(0, 8)) {
+    for (const dec of (state.decisionLog || []).slice(0, 12)) {
       const item = document.createElement("div");
-      item.className = "diary-entry";
+      item.className = `diary-entry${dec.mode === "brain-error" ? " decision-error" : ""}`;
       const meta = document.createElement("div");
       meta.className = "diary-entry-meta";
-      meta.textContent = `${dec.action} · ${dec.mode}`;
+      const time = new Date(dec.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      meta.textContent = `${time} · ${dec.action} · ${dec.mode}`;
+      item.append(meta);
+      if (dec.reasoning) {
+        const why = document.createElement("div");
+        why.className = "decision-reasoning";
+        why.textContent = dec.reasoning;
+        item.append(why);
+      }
       const body = document.createElement("div");
       body.className = "diary-entry-text";
       body.textContent = dec.summary;
-      item.append(meta, body);
+      item.append(body);
       this.decisionsBox.appendChild(item);
     }
 
@@ -462,10 +471,18 @@ export class PreviewOverlay {
 
     if (config) {
       this.llmPill.classList.toggle("live", config.isLlmActive);
-      this.llmPill.classList.toggle("fallback", !config.isLlmActive);
-      this.llmPill.textContent = config.isLlmActive
-        ? `Free-Will LLM: ${config.provider} (${config.model})`
-        : "Fallback Mode · Connect LLM in Setup";
+      const health = config.brainHealth;
+      if (!config.isLlmActive) {
+        this.llmPill.textContent = "Fallback Mode · Connect LLM in Setup";
+      } else if (health?.status === "resting" && health.backoffUntil) {
+        const until = new Date(health.backoffUntil).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        this.llmPill.textContent = `Brain resting until ${until} · ${health.lastError}`;
+      } else if (health?.status === "error") {
+        this.llmPill.textContent = `Brain error · ${health.lastError}`;
+      } else {
+        this.llmPill.textContent = `Thinking freely: ${config.provider} (${config.model})`;
+      }
+      this.llmPill.classList.toggle("fallback", !config.isLlmActive || health?.status !== "ok");
     }
 
     if (config && document.activeElement?.closest(".config-form") == null) {

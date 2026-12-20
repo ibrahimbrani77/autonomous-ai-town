@@ -871,3 +871,14 @@ body {
 .trace-list {
   max-height: 140px;
 }
+
+.decision-reasoning {
+  font-size: 12px;
+  font-style: italic;
+  color: #a5b4fc;
+  margin: 4px 0 2px;
+  line-height: 1.4;
+}
+.decision-error .diary-entry-meta {
+  color: #fca5a5;
+}

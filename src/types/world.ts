@@ -48,6 +48,7 @@ export interface DecisionLogEntry {
   mode: string;
   action: string;
   summary: string;
+  reasoning?: string;
 }
 
 export interface WorldState {
@@ -55,6 +56,7 @@ export interface WorldState {
     name: string;
     petName: string;
     goal: string;
+    plan?: string;
     starCoins: number;
     location: LandmarkId;
     state: string;
@@ -77,8 +79,15 @@ export interface BrainConfigPublic {
   ollamaUrl: string;
   openaiBaseUrl: string;
   tickIntervalSeconds: number;
+  maxStepsPerTick?: number;
   allowWebBrowse: boolean;
   hasApiKey: boolean;
   isLlmActive: boolean;
   requiresAdminToken: boolean;
+  brainHealth?: {
+    status: "ok" | "error" | "resting";
+    lastError: string;
+    backoffUntil: string | null;
+    lastOkAt: string;
+  };
 }

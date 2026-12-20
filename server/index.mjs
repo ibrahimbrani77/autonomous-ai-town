@@ -10,7 +10,7 @@ import {
   saveBrainConfig,
   saveWorldState,
 } from "./store.mjs";
-import { ensureInitialCreationSeed, runCognitiveTick } from "./brain.mjs";
+import { ensureInitialCreationSeed, getLlmHealth, runCognitiveTick } from "./brain.mjs";
 import { buildAndSaveCreation } from "./creator.mjs";
 
 const isPublicMode =
@@ -58,11 +58,15 @@ function checkRateLimit(req, bucket, maxHits = 8, windowMs = 60000) {
   return true;
 }
 
+function publicConfig() {
+  return { ...sanitizePublicConfig(brainConfig), brainHealth: getLlmHealth() };
+}
+
 function broadcastState() {
   const payload = JSON.stringify({
     type: "state",
     state: worldState,
-    config: sanitizePublicConfig(brainConfig),
+    config: publicConfig(),
   });
   for (const res of sseClients) {
     try {
@@ -77,13 +81,27 @@ async function triggerTick(options = {}) {
   if (isTicking) return worldState;
   isTicking = true;
   try {
-    await runCognitiveTick(worldState, brainConfig, options);
+    await runCognitiveTick(worldState, brainConfig, options, () => {
+      saveWorldState(worldState);
+      broadcastState();
+    });
     saveWorldState(worldState);
     broadcastState();
   } finally {
     isTicking = false;
   }
   return worldState;
+}
+
+// Visitor-triggered ticks share one global cooldown so the public can't burn the LLM quota.
+const VISITOR_TICK_COOLDOWN_MS = 30000;
+let lastVisitorTickAt = 0;
+function triggerVisitorTick(options = {}) {
+  const now = Date.now();
+  if (isTicking || now - lastVisitorTickAt < VISITOR_TICK_COOLDOWN_MS) return false;
+  lastVisitorTickAt = now;
+  void triggerTick(options);
+  return true;
 }
 
 function scheduleLoop() {
@@ -148,9 +166,23 @@ function serveFileSafe(res, baseDir, relPath, isUserCreation = false) {
   return true;
 }
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-  const pathname = decodeURIComponent(url.pathname);
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch((err) => {
+    console.error("[server] request failed:", err);
+    if (!res.headersSent) sendJson(res, 500, { error: "Internal server error" });
+    else res.end();
+  });
+});
+
+async function handleRequest(req, res) {
+  let url;
+  let pathname;
+  try {
+    url = new URL(req.url || "/", "http://localhost");
+    pathname = decodeURIComponent(url.pathname);
+  } catch {
+    return sendJson(res, 400, { error: "Malformed URL" });
+  }
 
   if (req.method === "GET" && pathname === "/api/health") {
     return sendJson(res, 200, {
@@ -163,7 +195,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && pathname === "/api/state") {
     return sendJson(res, 200, {
       state: worldState,
-      config: sanitizePublicConfig(brainConfig),
+      config: publicConfig(),
     });
   }
 
@@ -178,7 +210,7 @@ const server = http.createServer(async (req, res) => {
       `data: ${JSON.stringify({
         type: "state",
         state: worldState,
-        config: sanitizePublicConfig(brainConfig),
+        config: publicConfig(),
       })}\n\n`
     );
     const keepAlive = setInterval(() => {
@@ -213,7 +245,8 @@ const server = http.createServer(async (req, res) => {
       });
       if (worldState.offerings.length > 30) worldState.offerings.length = 30;
       saveWorldState(worldState);
-      await triggerTick({ forceLocation: "shrine" });
+      broadcastState();
+      triggerVisitorTick({ forceLocation: "shrine" });
       return sendJson(res, 200, { state: worldState });
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
@@ -243,8 +276,8 @@ const server = http.createServer(async (req, res) => {
     if (!checkRateLimit(req, "think", 10, 60000)) {
       return sendJson(res, 429, { error: "Please wait a few seconds between manual steps." });
     }
-    const updated = await triggerTick();
-    return sendJson(res, 200, { state: updated });
+    const started = triggerVisitorTick();
+    return sendJson(res, started ? 202 : 200, { state: worldState, started });
   }
 
   if (req.method === "POST" && pathname === "/api/creations") {
@@ -326,6 +359,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === "POST" && pathname === "/api/config") {
+    if (isPublicMode && !(brainConfig.adminToken && brainConfig.adminToken.trim())) {
+      return sendJson(res, 403, { error: "Config is locked: set the ADMIN_TOKEN env var on the server." });
+    }
     if (brainConfig.adminToken && brainConfig.adminToken.trim().length > 0) {
       const provided = String(req.headers["x-admin-token"] || "");
       if (provided !== brainConfig.adminToken) {
@@ -356,6 +392,9 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.allowWebBrowse === "boolean") {
         patch.allowWebBrowse = body.allowWebBrowse;
       }
+      if (typeof body.maxStepsPerTick === "number" && Number.isFinite(body.maxStepsPerTick)) {
+        patch.maxStepsPerTick = Math.max(1, Math.min(8, Math.round(body.maxStepsPerTick)));
+      }
       if (typeof body.tickIntervalSeconds === "number" && Number.isFinite(body.tickIntervalSeconds)) {
         patch.tickIntervalSeconds = Math.max(5, Math.min(300, Math.round(body.tickIntervalSeconds)));
       }
@@ -363,7 +402,7 @@ const server = http.createServer(async (req, res) => {
       brainConfig = saveBrainConfig(patch);
       scheduleLoop();
       broadcastState();
-      return sendJson(res, 200, { config: sanitizePublicConfig(brainConfig) });
+      return sendJson(res, 200, { config: publicConfig() });
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
     }
@@ -385,7 +424,7 @@ const server = http.createServer(async (req, res) => {
 
   res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
   res.end("Not found. Run `npm run build` first to build the frontend.");
-});
+}
 
 scheduleLoop();
 server.listen(PORT, HOST, () => {

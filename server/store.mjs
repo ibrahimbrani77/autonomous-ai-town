@@ -19,6 +19,7 @@ export function createDefaultState() {
       name: "Kiwi",
       petName: "Mochi",
       goal: "Save 30 Star Coins for a midnight railway ticket & build 5 tiny web toys",
+      plan: "",
       starCoins: 8,
       location: "plaza",
       state: "Exploring",
@@ -106,6 +107,7 @@ export function loadWorldState() {
     const raw = fs.readFileSync(STATE_FILE, "utf8");
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed.decisionLog)) parsed.decisionLog = [];
+    if (typeof parsed.agent?.plan !== "string") parsed.agent.plan = "";
     return parsed;
   } catch {
     const fallback = createDefaultState();
@@ -129,6 +131,7 @@ export function getDefaultBrainConfig() {
     apiKey: process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY || "",
     openaiBaseUrl: process.env.OPENAI_BASE_URL || "https://api.openai.com/v1",
     tickIntervalSeconds: Number(process.env.TICK_SECONDS || 14),
+    maxStepsPerTick: Number(process.env.MAX_STEPS_PER_TICK || 4),
     allowWebBrowse: true,
     adminToken: process.env.ADMIN_TOKEN || "",
   };
@@ -162,6 +165,7 @@ export function sanitizePublicConfig(config) {
     ollamaUrl: config.ollamaUrl,
     openaiBaseUrl: config.openaiBaseUrl,
     tickIntervalSeconds: config.tickIntervalSeconds,
+    maxStepsPerTick: config.maxStepsPerTick,
     allowWebBrowse: Boolean(config.allowWebBrowse),
     hasApiKey: Boolean(config.apiKey && config.apiKey.trim().length > 0),
     isLlmActive:
