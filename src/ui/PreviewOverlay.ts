@@ -531,7 +531,7 @@ export class PreviewOverlay {
     this.lastState = state;
     this.renderDiary(state);
     this.renderNow(state);
-    this.renderLife(state);
+    if (!this.lifeBox.contains(document.activeElement)) this.renderLife(state);
     if (!this.ownerBox.contains(document.activeElement)) this.renderOwner(state);
     this.clockText.textContent = state.town ? `${state.town.isNight ? "☾" : "☀"} ${state.town.time}` : "";
 
@@ -696,7 +696,9 @@ export class PreviewOverlay {
     box.innerHTML = "";
     const products = (state.products || []).filter((p) => p.status === "proposed");
     const wants = (state.wants || []).filter((w) => w.status === "waiting");
-    if (!products.length && !wants.length) {
+    const quoted = (state.commissions || []).filter((c) => c.status === "quoted");
+    const awaitingPay = (state.commissions || []).filter((c) => c.status === "approved");
+    if (!products.length && !wants.length && !quoted.length && !awaitingPay.length) {
       box.append(el("div", "hint", "Nothing waiting."));
       return;
     }
@@ -728,6 +730,27 @@ export class PreviewOverlay {
       pay.dataset.role = "pay-link";
       pay.placeholder = "https:// your payment link";
       card.append(pay, noteInput(), buttons());
+      box.append(card);
+    }
+    for (const c of quoted) {
+      const card = el("div", "diary-entry");
+      card.dataset.kind = "commission";
+      card.dataset.id = c.id;
+      card.append(el("div", "diary-entry-meta", `commission from ${c.visitor} · Kiwi quoted $${c.priceUsd}`), el("div", "diary-entry-text", c.request));
+      if (c.kiwiNote) card.append(el("div", "decision-reasoning", c.kiwiNote));
+      const pay = el("input", "owner-input");
+      pay.type = "url";
+      pay.dataset.role = "pay-link";
+      pay.placeholder = "https:// your payment link for this";
+      card.append(pay, noteInput(), buttons());
+      box.append(card);
+    }
+    for (const c of awaitingPay) {
+      const card = el("div", "diary-entry");
+      card.dataset.kind = "commissionpaid";
+      card.dataset.id = c.id;
+      card.append(el("div", "diary-entry-meta", `waiting for ${c.visitor} to pay $${c.priceUsd}`), el("div", "diary-entry-text", c.request), el("div", "hint", "Approve = you've seen the payment arrive. Decline = cancel."));
+      card.append(buttons());
       box.append(card);
     }
     for (const w of wants) {
@@ -791,6 +814,52 @@ export class PreviewOverlay {
       for (const st of t.steps.slice(-6)) steps.append(el("li", "", `${timeOf(st.at)} · ${st.text}`));
       card.append(steps);
       threadSec.append(card);
+    }
+
+    const commSec = section("Commissions");
+    commSec.append(el("div", "hint", "Ask Kiwi to make something for you. He quotes a price; you pay through his owner's link once it's approved."));
+    const form = el("form", "commission-form");
+    const who = el("input", "owner-input");
+    who.placeholder = "Your name";
+    who.maxLength = 24;
+    const what = el("textarea", "owner-input");
+    what.placeholder = "What should Kiwi make? (a page, a tiny game, a poster…)";
+    what.maxLength = 400;
+    what.rows = 2;
+    const send = el("button", "mini-btn", "Request");
+    send.type = "submit";
+    const msg = el("div", "hint");
+    form.append(who, what, send, msg);
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      send.disabled = true;
+      const res = await fetch("/api/commissions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: who.value, request: what.value }) }).catch(() => null);
+      const data = res ? await res.json().catch(() => ({})) : {};
+      msg.textContent = res?.ok ? "Sent! Kiwi will quote it soon." : data.error || "Couldn't send.";
+      if (res?.ok) what.value = "";
+      send.disabled = false;
+    });
+    commSec.append(form);
+    const statusText: Record<string, string> = { requested: "waiting for Kiwi's quote", quoted: "quoted, owner reviewing", approved: "ready to pay", paid: "paid · Kiwi is making it", delivered: "delivered", declined: "declined", cancelled: "cancelled" };
+    for (const c of (state.commissions || []).slice(0, 8)) {
+      const card = el("div", "diary-entry");
+      card.append(el("div", "diary-entry-meta", `${c.visitor} · ${statusText[c.status] || c.status}${c.priceUsd ? ` · $${c.priceUsd}` : ""}`), el("div", "diary-entry-text", c.request));
+      if (c.kiwiNote) card.append(el("div", "decision-reasoning", `Kiwi: ${c.kiwiNote}`));
+      if (c.status === "approved" && c.paymentLink) {
+        const a = el("a", "mini-btn", "Pay");
+        a.href = c.paymentLink;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        card.append(a);
+      }
+      if (c.status === "delivered" && c.url) {
+        const a = el("a", "mini-btn", "Open it");
+        a.href = c.url;
+        a.target = "_blank";
+        a.rel = "noopener";
+        card.append(a);
+      }
+      commSec.append(card);
     }
 
     const companions = state.companions || [];

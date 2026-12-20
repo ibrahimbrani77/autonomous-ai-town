@@ -6,7 +6,7 @@
  * Kiwi never writes payment links. Only the owner pastes one, and only https is accepted.
  */
 import crypto from "node:crypto";
-import { publicUrl } from "./notify.mjs";
+import { notifyOwner, publicUrl } from "./notify.mjs";
 import { addPlace } from "./places.mjs";
 
 const LINK_TTL_MS = 7 * 24 * 3600000;
@@ -51,11 +51,18 @@ function cleanHttpsUrl(raw) {
 export function findPending(state, kind, id) {
   if (kind === "product") return state.products.find((p) => p.id === id) || null;
   if (kind === "want") return state.wants.find((w) => w.id === id) || null;
+  if (kind === "commission" || kind === "commissionpaid") return (state.commissions || []).find((c) => c.id === id) || null;
   return null;
 }
 
 export function isPending(kind, item) {
-  return Boolean(item) && ((kind === "product" && item.status === "proposed") || (kind === "want" && item.status === "waiting"));
+  return (
+    Boolean(item) &&
+    ((kind === "product" && item.status === "proposed") ||
+      (kind === "want" && item.status === "waiting") ||
+      (kind === "commission" && item.status === "quoted") ||
+      (kind === "commissionpaid" && item.status === "approved"))
+  );
 }
 
 function diary(state, title, kind, text) {
@@ -108,6 +115,35 @@ export function decide(state, kind, id, decision, { paymentLink = "", note = "",
     return { ok: true, message: approve ? "Approved. It's live in Kiwi's shop." : "Declined. Kiwi will learn from it." };
   }
 
+  if (kind === "commission") {
+    if (approve) {
+      const link = cleanHttpsUrl(paymentLink);
+      if (!link) return { ok: false, message: "Approving needs your payment link for this commission (an https:// link)." };
+      Object.assign(item, { status: "approved", paymentLink: link, ownerNote, decidedAt: now });
+      diary(state, "A commission is on", "shop", `My owner approved ${item.visitor}'s commission ("${item.request.slice(0, 80)}") at $${item.priceUsd}. Waiting for them to pay.`);
+      const paid = reviewLink("commissionpaid", item.id);
+      notifyOwner("product", `Mark paid: ${item.visitor}'s commission`, `When ${item.visitor} has paid $${item.priceUsd} through your link, confirm it here and Kiwi will start making it:\n${paid || "(use the Setup tab)"}\n\nKiwi never sees payments; only your confirmation counts.`);
+    } else {
+      Object.assign(item, { status: "declined", ownerNote, decidedAt: now });
+      diary(state, "Commission declined", "shop", `My owner passed on ${item.visitor}'s commission.${ownerNote ? ` "${ownerNote}"` : ""}`);
+    }
+    return { ok: true, message: approve ? "Approved. The visitor can now pay with your link; you'll get a 'mark paid' link." : "Declined." };
+  }
+
+  if (kind === "commissionpaid") {
+    if (approve) {
+      Object.assign(item, { status: "paid", paidAt: now });
+      joy(state, 12);
+      state.agent.thought = `${item.visitor} paid for their commission. Time to make it properly.`;
+      diary(state, "Paid commission", "shop", `${item.visitor} paid for their commission: "${item.request.slice(0, 120)}". I need to make it.`);
+      memory(state, 9, ["commission", "paid"], `${item.visitor} paid $${item.priceUsd} for a commission: ${item.request}. I must deliver it with deliver_commission.`);
+    } else {
+      Object.assign(item, { status: "cancelled", decidedAt: now });
+      diary(state, "Commission cancelled", "shop", `${item.visitor}'s commission was cancelled.`);
+    }
+    return { ok: true, message: approve ? "Marked paid. Kiwi will make it." : "Cancelled." };
+  }
+
   // wants
   if (approve) {
     const told = ownerNote || `${item.thing} is in the town now.`;
@@ -149,15 +185,23 @@ export function reviewPage(state, q) {
   const item = findPending(state, q.k, q.id);
   if (!isPending(q.k, item)) return page("Kiwi · review", `<div class="card"><h1>Already decided</h1><p class="muted">Nothing left to do here.</p></div>`);
   const hidden = ["k", "id", "e", "t"].map((n) => `<input type="hidden" name="${n}" value="${esc(q[n])}">`).join("");
-  const details =
-    q.k === "product"
+  const commissionDetails =
+    q.k === "commission"
+      ? `<h1>Commission from ${esc(item.visitor)}</h1><p class="muted">Kiwi quoted $${esc(item.priceUsd)}</p><p>"${esc(item.request)}"</p>${item.kiwiNote ? `<p class="muted">Kiwi: ${esc(item.kiwiNote)}</p>` : ""}
+         <label for="pl">Your payment link for this (required to approve)</label>
+         <input id="pl" name="paymentLink" type="url" placeholder="https://buy.stripe.com/…">`
+      : q.k === "commissionpaid"
+        ? `<h1>Did ${esc(item.visitor)} pay?</h1><p class="muted">$${esc(item.priceUsd)} via your link · "${esc(item.request)}"</p><p>Approve only once you've seen the payment arrive. Kiwi then makes it.</p>`
+        : null;
+  const details = commissionDetails ||
+    (q.k === "product"
       ? `<h1>${esc(item.title)}</h1><p class="muted">Kiwi wants to sell this · suggested price $${esc(item.priceUsd)}</p>
          <p>${esc(item.description)}</p>${item.why ? `<p class="muted">Why: ${esc(item.why)}</p>` : ""}
          ${item.basedOnUrl ? `<p><a style="color:#7dd3fc" href="${esc(publicUrl(item.basedOnUrl))}" target="_blank" rel="noopener noreferrer">See what it's based on</a></p>` : ""}
          <label for="pl">Your payment link (required to approve)</label>
          <input id="pl" name="paymentLink" type="url" placeholder="https://buy.stripe.com/… or Gumroad / Ko-fi link">`
       : `<h1>${esc(item.thing)}</h1><p class="muted">Kiwi wishes the town had this</p><p>${esc(item.why)}</p>
-         <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="build" value="1" checked style="width:auto"> Add it to the 3D town as a new place</label>`;
+         <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="build" value="1" checked style="width:auto"> Add it to the 3D town as a new place</label>`);
   return page(
     "Kiwi · review",
     `<form class="card" method="post" action="/owner/review">${hidden}${details}

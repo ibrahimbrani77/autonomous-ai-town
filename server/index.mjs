@@ -275,6 +275,25 @@ async function handleRequest(req, res) {
     return;
   }
 
+  if (req.method === "POST" && pathname === "/api/commissions") {
+    if (!checkRateLimit(req, "commissions", 3, 10 * 60000)) return sendJson(res, 429, { error: "Too many requests. Try again later." });
+    try {
+      const body = await readRequestJson(req);
+      const request = String(body.request || "").trim().slice(0, 400);
+      const visitor = String(body.name || "").trim().replace(/\s+/g, " ").slice(0, 24) || "a visitor";
+      if (request.length < 8) return sendJson(res, 400, { error: "Describe what you'd like Kiwi to make." });
+      const open = worldState.commissions.filter((c) => ["requested", "quoted", "approved", "paid"].includes(c.status)).length;
+      if (open >= 6) return sendJson(res, 429, { error: "Kiwi has a full queue of commissions right now. Try again later." });
+      worldState.commissions.unshift({ id: `cm-${crypto.randomBytes(3).toString("hex")}`, visitor, request, status: "requested", priceUsd: 0, kiwiNote: "", paymentLink: "", url: "", createdAt: new Date().toISOString() });
+      worldState.commissions.splice(30);
+      saveWorldState(worldState);
+      broadcastState();
+      return sendJson(res, 200, { ok: true });
+    } catch {
+      return sendJson(res, 400, { error: "Bad request." });
+    }
+  }
+
   if (req.method === "POST" && pathname === "/api/offerings") {
     if (!checkRateLimit(req, "offerings", 8, 60000)) {
       return sendJson(res, 429, { error: "Too many notes right now. Try again in a minute." });

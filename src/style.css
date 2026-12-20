@@ -931,3 +931,4 @@ body {
 .dock-btn.custom-place { color: #fcd34d; }
 .companion-dot { width: 10px; height: 10px; border-radius: 50%; flex: none; align-self: center; }
 .talk-line { margin-top: 6px; font-size: 12px; }
+.commission-form { display: grid; gap: 6px; margin: 8px 0 10px; }

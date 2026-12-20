@@ -147,7 +147,7 @@ export function migrateState(st) {
   }
   a.lastDigestDate ??= "";
   a.notifyCount ??= 0;
-  for (const key of ["decisionLog", "threads", "wants", "ideas", "products", "places", "companions", "beingMessages", "offerings", "diary", "memories", "creations", "shopItems"]) {
+  for (const key of ["decisionLog", "threads", "wants", "ideas", "products", "places", "companions", "beingMessages", "commissions", "offerings", "diary", "memories", "creations", "shopItems"]) {
     if (!Array.isArray(st[key])) st[key] = [];
   }
   if (!st.visitors || typeof st.visitors !== "object") st.visitors = {};
