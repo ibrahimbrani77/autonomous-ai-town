@@ -1207,6 +1207,7 @@ export async function runCognitiveTick(state, config, options = {}, onStep) {
 
   if (Math.random() < 0.08) addDiary(state, { title: agent.petName, kind: "pet", text: pick(MOCHI_LINES) });
   maybeSendDigest(state, town);
+  await maybeWriteGazette(state, config, town).catch((e) => console.warn("[gazette]", e.message));
   companionLife(state);
 
   if (isNightHour(town.hour)) {
@@ -1224,6 +1225,25 @@ export async function runCognitiveTick(state, config, options = {}, onStep) {
   trackMood(state);
   await maybeReflect(state, config);
   return state;
+}
+
+/** Once a day (after 20:00 town time) Kiwi writes a short public Gazette entry about his day. */
+async function maybeWriteGazette(state, config, town) {
+  if (town.hour < 20 || state.agent.lastGazetteDate === town.dateKey || !isLlmConfigured(config)) return;
+  const since = Date.now() - 24 * 3600000;
+  const today = state.diary.filter((d) => new Date(d.timestamp).getTime() > since).slice(0, 20).reverse();
+  if (today.length < 3) return;
+  const res = await callConfiguredLlm(
+    config,
+    `You are ${state.agent.name}, a small bird, writing today's entry of your little public newspaper, "Kiwi's Gazette", for people who follow your life. Warm, wry, specific, under 170 words, first person. Mention real things from today (what you made, read, who visited, what Mochi and your companions did). No marketing, no hashtags. Reply JSON: {"headline": string under 70 chars, "body": string}`,
+    today.map((d) => `${d.title || d.kind}: ${d.text.slice(0, 160)}`).join("\n"),
+    { tier: "lite" }
+  );
+  if (!res.ok || !res.data?.body) return; // try again next tick
+  state.agent.lastGazetteDate = town.dateKey;
+  state.gazette.unshift({ date: town.dateKey, headline: String(res.data.headline || "Today in town").slice(0, 90), body: String(res.data.body).slice(0, 1400), at: nowIso() });
+  state.gazette.splice(60);
+  addDiary(state, { title: "Wrote the Gazette", kind: "making", text: `Today's Gazette: "${state.gazette[0].headline}"` });
 }
 
 function maybeSendDigest(state, town) {

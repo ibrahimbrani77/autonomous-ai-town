@@ -816,6 +816,14 @@ export class PreviewOverlay {
       threadSec.append(card);
     }
 
+    const gz = section("Kiwi's Gazette");
+    const latest = (state.gazette || [])[0];
+    if (latest) gz.append(el("div", "diary-entry-text", latest.headline));
+    const gzLink = el("a", "mini-btn", latest ? "Read the Gazette" : "Gazette (first issue tonight)");
+    gzLink.href = "/gazette";
+    gzLink.target = "_blank";
+    gz.append(gzLink);
+
     const commSec = section("Commissions");
     commSec.append(el("div", "hint", "Ask Kiwi to make something for you. He quotes a price; you pay through his owner's link once it's approved."));
     const form = el("form", "commission-form");

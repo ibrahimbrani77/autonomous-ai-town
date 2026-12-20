@@ -135,6 +135,7 @@ export interface WorldState {
   wants?: TownWant[];
   visitors?: Record<string, VisitorRecord>;
   collections?: Record<string, string[]>;
+  gazette?: Array<{ date: string; headline: string; body: string; at: string }>;
   commissions?: Array<{ id: string; visitor: string; request: string; status: string; priceUsd: number; kiwiNote: string; paymentLink: string; url: string; createdAt: string }>;
   companions?: Array<{ id: string; name: string; species: string; personality: string; why: string; color: string; location: string; mood: string; bond: number; createdAt: string; talks: Array<{ at: string; kiwi: string; them: string }> }>;
   places?: Array<{ id: string; name: string; kind: string; note: string; why: string; by: string; slot: number; builtAt: string }>;

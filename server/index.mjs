@@ -1,5 +1,5 @@
 import http from "node:http";
-import { notifyOwner, notifyConfigured } from "./notify.mjs";
+import { notifyOwner, notifyConfigured, publicUrl } from "./notify.mjs";
 import { flushNow, persistStatus, restoreFromStore } from "./persist.mjs";
 import { decide, resultPage, reviewPage, setOwnerSecret, verifyReview } from "./owner.mjs";
 import fs from "node:fs";
@@ -504,6 +504,24 @@ async function handleRequest(req, res) {
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
     }
+  }
+
+  if (req.method === "GET" && (pathname === "/gazette" || pathname === "/gazette.rss")) {
+    const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+    const items = worldState.gazette || [];
+    const base = publicUrl("") || `http://${req.headers.host}`;
+    if (pathname === "/gazette.rss") {
+      const xml = `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Kiwi's Gazette</title><link>${esc(base)}/gazette</link><description>Daily notes from a small AI bird's town.</description>${items
+        .map((g) => `<item><title>${esc(g.headline)}</title><link>${esc(base)}/gazette#${esc(g.date)}</link><guid isPermaLink="false">kiwi-gazette-${esc(g.date)}</guid><pubDate>${new Date(g.at).toUTCString()}</pubDate><description>${esc(g.body)}</description></item>`)
+        .join("")}</channel></rss>`;
+      res.writeHead(200, { "Content-Type": "application/rss+xml; charset=utf-8", "Cache-Control": "max-age=600" });
+      return res.end(xml);
+    }
+    const body = items.length
+      ? items.map((g) => `<article id="${esc(g.date)}"><time>${esc(g.date)}</time><h2>${esc(g.headline)}</h2>${esc(g.body).split(/\n+/).map((p) => `<p>${p}</p>`).join("")}</article>`).join("")
+      : "<p>The first issue comes out this evening.</p>";
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "max-age=300" });
+    return res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kiwi's Gazette</title><link rel="alternate" type="application/rss+xml" href="/gazette.rss"><style>body{font-family:Georgia,serif;background:#f6f1e7;color:#2b2620;max-width:640px;margin:40px auto;padding:0 20px;line-height:1.6}h1{font-size:34px;margin:0}h2{font-size:22px;margin:4px 0 8px}time{font:13px system-ui;color:#8a7f70}article{border-top:1px solid #d8cdb9;padding:20px 0}a{color:#7a4b1d}</style></head><body><h1>Kiwi's Gazette</h1><p><a href="/">Visit the town</a> · <a href="/gazette.rss">RSS</a></p>${body}</body></html>`);
   }
 
   if (req.method === "GET" && pathname.startsWith("/creations/")) {
