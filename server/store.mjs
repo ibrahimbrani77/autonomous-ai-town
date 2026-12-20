@@ -21,7 +21,8 @@ export function createDefaultState() {
       petName: "Mochi",
       goal: "Save 30 Star Coins for a midnight railway ticket & build 5 tiny web toys",
       plan: "",
-      starCoins: 20,
+      starCoins: 100,
+      purseTopUp: 1,
       location: "plaza",
       state: "Exploring",
       thought: "Waking up in town — checking memories and planning today's little projects.",
@@ -138,6 +139,11 @@ export function migrateState(st) {
   a.lastDreamDate ??= "";
   if (!Array.isArray(a.moodHistory)) a.moodHistory = [];
   if (!a.hobbies || typeof a.hobbies !== "object") a.hobbies = {};
+  // one-time: existing worlds get the new 100-coin starting purse
+  if (!a.purseTopUp) {
+    a.starCoins = Math.max(a.starCoins || 0, 100);
+    a.purseTopUp = 1;
+  }
   a.lastDigestDate ??= "";
   a.notifyCount ??= 0;
   for (const key of ["decisionLog", "threads", "wants", "ideas", "products", "places", "companions", "offerings", "diary", "memories", "creations", "shopItems"]) {
