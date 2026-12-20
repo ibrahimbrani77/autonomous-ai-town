@@ -206,7 +206,8 @@ async function readWikipediaArticle(title, allowBrowse) {
 /* LLM adapters with visible errors and rate-limit backoff             */
 /* ------------------------------------------------------------------ */
 
-const llmHealth = { backoffUntil: 0, failures: 0, lastError: "", lastOkAt: "" };
+const llmHealth = { backoffUntil: 0, failures: 0, lastError: "", lastOkAt: "", lastModel: "" };
+let geminiRanking = null;
 
 export function getLlmHealth() {
   const resting = Date.now() < llmHealth.backoffUntil;
@@ -215,6 +216,7 @@ export function getLlmHealth() {
     lastError: llmHealth.lastError,
     backoffUntil: resting ? new Date(llmHealth.backoffUntil).toISOString() : null,
     lastOkAt: llmHealth.lastOkAt,
+    lastModel: llmHealth.lastModel,
   };
 }
 
@@ -240,16 +242,18 @@ function parseJsonSafe(raw) {
   }
 }
 
+const GEMINI_BASE = (process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta").replace(/\/$/, "");
+
 /**
- * Picks the newest general-purpose Gemini Flash model this key can call.
- * Prefers stable over preview, and full Flash over Flash-Lite.
+ * Ranks the general-purpose Gemini Flash models this key can call, best first.
+ * Prefers newer, stable over preview, and full Flash over Flash-Lite.
  */
-export async function resolveGeminiModel(apiKey, fetchImpl = fetch) {
+export async function rankGeminiModels(apiKey, fetchImpl = fetch) {
   try {
-    const res = await fetchImpl("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", {
+    const res = await fetchImpl(`${GEMINI_BASE}/models?pageSize=200`, {
       headers: { "x-goog-api-key": apiKey },
     });
-    if (!res.ok) return null;
+    if (!res.ok) return [];
     const data = await res.json();
     const score = (name) => {
       const [, major, minor] = name.match(/^gemini-(\d+)\.?(\d*)/) || [];
@@ -265,10 +269,14 @@ export async function resolveGeminiModel(apiKey, fetchImpl = fetch) {
       .map((m) => String(m.name || "").replace(/^models\//, ""))
       .filter((n) => /^gemini-\d+(\.\d+)?-flash/.test(n) && !/(image|tts|audio|live|exp|embedding)/.test(n))
       .sort((a, b) => score(b) - score(a));
-    return names[0] || null;
+    return names;
   } catch {
-    return null;
+    return [];
   }
+}
+
+export async function resolveGeminiModel(apiKey, fetchImpl = fetch) {
+  return (await rankGeminiModels(apiKey, fetchImpl))[0] || null;
 }
 
 async function failFromResponse(provider, res) {
@@ -289,7 +297,7 @@ async function failFromResponse(provider, res) {
 /**
  * Returns { ok: true, data } or { ok: false, error }. Never throws.
  */
-async function callConfiguredLlm(config, systemPrompt, userPrompt, timeoutMs = 45000) {
+async function callConfiguredLlm(config, systemPrompt, userPrompt, timeoutMs = 75000) {
   if (!isLlmConfigured(config)) return { ok: false, error: "not-configured" };
   if (Date.now() < llmHealth.backoffUntil) return { ok: false, error: "backoff" };
 
@@ -313,28 +321,60 @@ async function callConfiguredLlm(config, systemPrompt, userPrompt, timeoutMs = 4
       if (!res.ok) await failFromResponse("ollama", res);
       text = (await res.json()).response;
     } else if (config.provider === "gemini") {
-      const geminiRequest = (model) =>
-        fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-          method: "POST",
-          signal: controller.signal,
-          headers: { "Content-Type": "application/json", "x-goog-api-key": config.apiKey },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: systemPrompt }] },
-            contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-            generationConfig: { responseMimeType: "application/json", temperature: 1.0 },
-          }),
-        });
-      let res = await geminiRequest(config.model || "gemini-2.5-flash");
-      if (res.status === 404) {
-        // Model retired or renamed: ask the API which models this key can use and switch.
-        const replacement = await resolveGeminiModel(config.apiKey);
-        if (replacement && replacement !== config.model) {
-          console.log(`[brain] gemini model "${config.model}" unavailable; switching to "${replacement}"`);
-          config.model = replacement;
-          res = await geminiRequest(replacement);
+      // Each attempt gets its own timeout so a fallback model still has time to answer.
+      const attempt = async (model) => {
+        const ctl = new AbortController();
+        const t = setTimeout(() => ctl.abort(), timeoutMs);
+        try {
+          return await fetch(`${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent`, {
+            method: "POST",
+            signal: ctl.signal,
+            headers: { "Content-Type": "application/json", "x-goog-api-key": config.apiKey },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: systemPrompt }] },
+              contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+              generationConfig: { responseMimeType: "application/json", temperature: 1.0 },
+            }),
+          });
+        } finally {
+          clearTimeout(t);
         }
+      };
+      const ranked = async () => {
+        if (!geminiRanking) geminiRanking = await rankGeminiModels(config.apiKey);
+        return geminiRanking;
+      };
+
+      let model = config.model || "gemini-2.5-flash";
+      let res = null;
+      let lastError = null;
+      const tried = new Set();
+      for (let i = 0; i < 3; i += 1) {
+        tried.add(model);
+        try {
+          res = await attempt(model);
+          lastError = null;
+        } catch (err) {
+          res = null;
+          lastError = err;
+        }
+        if (res?.ok) break;
+        const status = res?.status;
+        // 404: model retired -> switch permanently. 503/timeout: overloaded -> try the next model this time.
+        if (status !== 404 && status !== 503 && res) break;
+        const next = (await ranked()).find((m) => !tried.has(m));
+        if (!next) break;
+        if (status === 404) {
+          console.log(`[brain] gemini model "${model}" unavailable; switching to "${next}"`);
+          config.model = next;
+        } else {
+          console.log(`[brain] gemini model "${model}" overloaded (${status || "timeout"}); trying "${next}"`);
+        }
+        model = next;
       }
+      if (!res) throw lastError;
       if (!res.ok) await failFromResponse("gemini", res);
+      llmHealth.lastModel = model;
       const data = await res.json();
       text = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
     } else if (config.provider === "openai") {
@@ -600,7 +640,6 @@ async function executeTool(state, config, action, args) {
 async function runFreeWillAgent(state, config, options = {}, onStep) {
   const agent = state.agent;
   const maxSteps = clamp(Number(config.maxStepsPerTick) || 4, 1, 8);
-  const mode = `${config.provider}:${config.model}`;
   const systemPrompt = buildSystemPrompt(agent, maxSteps);
   const thisTick = [];
   let acted = false;
@@ -652,8 +691,9 @@ async function runFreeWillAgent(state, config, options = {}, onStep) {
     const observation = String(await executeTool(state, config, action, args));
     acted = true;
     thisTick.push({ step, action, args: compactArgs(args), observation: observation.slice(0, 1200) });
+    const usedModel = config.provider === "gemini" && llmHealth.lastModel ? llmHealth.lastModel : config.model;
     addDecisionLog(state, {
-      mode,
+      mode: `${config.provider}:${usedModel}`,
       action: formatAction(action, args),
       summary: observation.slice(0, 180),
       reasoning: String(decision.reasoning || "").slice(0, 500),
