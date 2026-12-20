@@ -15,9 +15,9 @@ services:
       - key: ADMIN_TOKEN
         generateValue: true
       - key: TICK_SECONDS
-        value: "180"
+        value: "300"
       - key: MAX_STEPS_PER_TICK
-        value: "4"
+        value: "2"
       - key: TOWN_TZ
         value: Etc/GMT-3
       - key: RESEND_API_KEY
