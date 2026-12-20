@@ -821,6 +821,16 @@ export class PreviewOverlay {
       }
     }
 
+    const self = state.agent.selfModel?.sections || {};
+    if (Object.keys(self).length) {
+      const selfSec = section("How Kiwi sees himself");
+      for (const [k, v] of Object.entries(self)) {
+        const card = el("div", "diary-entry");
+        card.append(el("div", "diary-entry-meta", k.replace(/_/g, " ")), el("div", "diary-entry-text", v));
+        selfSec.append(card);
+      }
+    }
+
     const hobbySec = section("Hobbies");
     const hobbies = Object.entries(state.agent.hobbies || {}).sort((x, y) => y[1].sessions - x[1].sessions);
     if (!hobbies.length) hobbySec.append(el("div", "hint", "Still looking for something to love."));

@@ -66,3 +66,113 @@ export async function readWikipediaArticle(title, allowBrowse) {
   return { title: page.title, text: String(page.extract).slice(0, 2200) };
 }
 
+/* ------------------------------------------------------------------ */
+/* Open web: any public page, read-only                                */
+/* ------------------------------------------------------------------ */
+import dns from "node:dns/promises";
+import net from "node:net";
+
+/** True for loopback, private, link-local (cloud metadata), CGNAT and other non-public ranges. */
+export function isPrivateAddress(ip) {
+  if (net.isIPv6(ip)) {
+    const v = ip.toLowerCase();
+    if (v.startsWith("::ffff:")) return isPrivateAddress(v.slice(7));
+    return v === "::" || v === "::1" || v.startsWith("fc") || v.startsWith("fd") || v.startsWith("fe80") || v.startsWith("ff");
+  }
+  const [a, b] = ip.split(".").map(Number);
+  return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19));
+}
+
+async function assertPublicUrl(raw) {
+  let u;
+  try { u = new URL(raw); } catch { throw new Error("That isn't a valid web address."); }
+  if (u.protocol !== "https:" && u.protocol !== "http:") throw new Error("Only http and https pages can be read.");
+  if (u.username || u.password) throw new Error("Addresses with logins can't be read.");
+  if (u.port && u.port !== "80" && u.port !== "443") throw new Error("Only standard web ports can be read.");
+  const host = u.hostname.replace(/^\[|\]$/g, "");
+  if (/^(localhost|.*\.local|.*\.internal)$/i.test(host)) throw new Error("That address is private.");
+  const addrs = net.isIP(host) ? [host] : (await dns.lookup(host, { all: true }).catch(() => [])).map((x) => x.address);
+  if (!addrs.length) throw new Error("That site couldn't be found.");
+  if (addrs.some(isPrivateAddress)) throw new Error("That address is private.");
+  return u;
+}
+
+function htmlToText(html) {
+  return html
+    .replace(/<(script|style|noscript|svg|head)[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<br\s*\/?>|<\/(p|div|li|h[1-6]|tr)>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n").trim();
+}
+
+/** Read one public page (GET only, redirects checked hop by hop). Returns {url,title,text,links} or throws. */
+export async function readAnyPage(rawUrl) {
+  let url = String(rawUrl || "").trim();
+  for (let hop = 0; hop < 4; hop += 1) {
+    const u = await assertPublicUrl(url);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 9000);
+    let res;
+    try {
+      res = await fetch(u, { redirect: "manual", signal: controller.signal, headers: { "User-Agent": "KiwiTownBot/1.0 (a small AI bird reading the web)", Accept: "text/html,text/plain;q=0.9" } });
+    } catch { clearTimeout(timer); throw new Error("The page didn't answer."); }
+    if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
+      clearTimeout(timer);
+      url = new URL(res.headers.get("location"), u).toString();
+      continue;
+    }
+    try {
+      if (!res.ok) throw new Error(`The page answered ${res.status}.`);
+      const type = res.headers.get("content-type") || "";
+      if (!/text\/html|text\/plain|application\/xhtml/i.test(type)) throw new Error("That isn't a readable text page.");
+      const reader = res.body.getReader();
+      const chunks = [];
+      let size = 0;
+      while (size < 1_500_000) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        size += value.length;
+      }
+      reader.cancel().catch(() => {});
+      const html = Buffer.concat(chunks).toString("utf8");
+      const title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || u.hostname).replace(/\s+/g, " ").trim().slice(0, 120);
+      const links = [];
+      for (const m of html.matchAll(/<a\s[^>]*href=["']([^"'#]+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+        const text = htmlToText(m[2]).slice(0, 60);
+        try {
+          const href = new URL(m[1], u);
+          if (text && /^https?:$/.test(href.protocol) && !links.some((l) => l.url === href.href)) links.push({ text, url: href.href });
+        } catch {}
+        if (links.length >= 15) break;
+      }
+      return { url: u.toString(), title, text: htmlToText(type.includes("plain") ? html.replace(/</g, "&lt;") : html).slice(0, 3500), links };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error("Too many redirects.");
+}
+
+/** Optional real web search (Brave Search API) when BRAVE_API_KEY is set. */
+export async function searchOpenWeb(query) {
+  const key = process.env.BRAVE_API_KEY;
+  if (!key) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const res = await fetch(`https://api.search.brave.com/res/v1/web/search?count=6&q=${encodeURIComponent(query)}`, {
+      signal: controller.signal,
+      headers: { Accept: "application/json", "X-Subscription-Token": key },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return (data.web?.results || []).slice(0, 6).map((r) => ({ title: r.title, snippet: `${String(r.description || "").replace(/<[^>]+>/g, "").slice(0, 200)} — ${r.url}`, source: "Web" }));
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}

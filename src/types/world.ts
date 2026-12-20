@@ -119,7 +119,8 @@ export interface WorldState {
     asleep?: boolean;
     latestChange?: { text: string; because: string | null; at: string } | null;
     moodHistory?: Array<{ t: string; v: number }>;
-    hobbies?: Record<string, { sessions: number; level: number; firstAt: string; lastAt?: string; notes: string[] }>;
+    selfModel?: { sections: Record<string, string>; revisions: Array<{ at: string; section: string; before: string; after: string }> };
+  hobbies?: Record<string, { sessions: number; level: number; firstAt: string; lastAt?: string; notes: string[] }>;
     interests: Record<string, number>;
     tickCount: number;
     lastTickAt: string;

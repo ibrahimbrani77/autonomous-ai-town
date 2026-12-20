@@ -139,6 +139,7 @@ export function migrateState(st) {
   a.lastDreamDate ??= "";
   if (!Array.isArray(a.moodHistory)) a.moodHistory = [];
   if (!a.hobbies || typeof a.hobbies !== "object") a.hobbies = {};
+  if (!a.selfModel || typeof a.selfModel !== "object") a.selfModel = { sections: {}, revisions: [] };
   // one-time: existing worlds get the new 100-coin starting purse
   if (!a.purseTopUp) {
     a.starCoins = Math.max(a.starCoins || 0, 100);
