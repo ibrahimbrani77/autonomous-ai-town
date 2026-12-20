@@ -366,6 +366,7 @@ export function addCustomPlace(scene: Scene, town: BuiltTown, shadows: ShadowGen
     signMat: makePbr(scene, `${place.id}-sign`, style.sign, 0.3, 0, style.sign.scale(0.8)),
   });
   tagInteractive(building, place.id, `${place.name} · built in Kiwi's town`);
+  addKindProps(scene, town.root, shadows, place, pos, style);
   const len = pos.length();
   town.landmarks[place.id] = {
     id: place.id,
@@ -374,6 +375,43 @@ export function addCustomPlace(scene: Scene, town: BuiltTown, shadows: ShadowGen
     lookAt: pos.add(new Vector3(0, 1.1, 0)),
   };
   return true;
+}
+
+/** Small details so a garden looks like a garden and an observatory has a dome. */
+function addKindProps(scene: Scene, parent: TransformNode, shadows: ShadowGenerator, place: CustomPlace, pos: Vector3, style: { wall: Color3; roof: Color3; sign: Color3 }): void {
+  const toCenter = pos.scale(-1).normalize();
+  const front = pos.add(toCenter.scale(1.9));
+  const side = new Vector3(-toCenter.z, 0, toCenter.x);
+  const add = (mesh: Mesh) => {
+    mesh.parent = parent;
+    shadows.addShadowCaster(mesh);
+  };
+  if (place.kind === "garden") {
+    const leaf = makePbr(scene, `${place.id}-leaf`, new Color3(0.3, 0.6, 0.3), 0.9, 0);
+    const bloom = makePbr(scene, `${place.id}-bloom`, new Color3(0.95, 0.5, 0.6), 0.6, 0, new Color3(0.3, 0.1, 0.15));
+    for (let i = -2; i <= 2; i += 1) {
+      const bush = MeshBuilder.CreateSphere(`${place.id}-bush${i}`, { diameter: 0.55, segments: 8 }, scene);
+      bush.position = front.add(side.scale(i * 0.6)).add(new Vector3(0, 0.25, 0));
+      bush.material = i % 2 ? bloom : leaf;
+      add(bush);
+    }
+  } else if (place.kind === "observatory") {
+    const dome = MeshBuilder.CreateSphere(`${place.id}-dome`, { diameter: 1.8, slice: 0.5, segments: 16 }, scene);
+    dome.position = pos.add(new Vector3(0, 2.6, 0));
+    dome.material = makePbr(scene, `${place.id}-dome`, new Color3(0.75, 0.8, 0.9), 0.3, 0.6);
+    add(dome);
+    const scope = MeshBuilder.CreateCylinder(`${place.id}-scope`, { diameter: 0.22, height: 1.3 }, scene);
+    scope.position = pos.add(new Vector3(0, 3.3, 0));
+    scope.rotation.z = 0.8;
+    scope.material = makePbr(scene, `${place.id}-scope`, new Color3(0.2, 0.2, 0.25), 0.4, 0.8);
+    add(scope);
+  } else if (place.kind === "bandstand" || place.kind === "studio" || place.kind === "gallery") {
+    const easel = MeshBuilder.CreateBox(`${place.id}-board`, { width: 0.9, height: 0.7, depth: 0.06 }, scene);
+    easel.position = front.add(new Vector3(0, 0.75, 0));
+    easel.lookAt(pos.add(new Vector3(0, 0.75, 0)));
+    easel.material = makePbr(scene, `${place.id}-board`, style.sign, 0.5, 0, style.sign.scale(0.4));
+    add(easel);
+  }
 }
 
 export function buildPreviewTown(

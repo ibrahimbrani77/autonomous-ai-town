@@ -28,6 +28,7 @@ import {
   buildPreviewTown,
 } from "../world/TownBuilder";
 import { CompanionLayer } from "../world/Companions";
+import { PosterWall } from "../world/PosterWall";
 
 interface SplashRing {
   mesh: Mesh;
@@ -84,6 +85,7 @@ export class AutonomousTownPreviewScene implements GameScene {
   private town!: BuiltTown;
   private shadows!: ShadowGenerator;
   private companions!: CompanionLayer;
+  private posters!: PosterWall;
   private agent!: AutonomousAgentPreview;
   private overlay!: PreviewOverlay;
   private glowLayer!: GlowLayer;
@@ -163,6 +165,7 @@ export class AutonomousTownPreviewScene implements GameScene {
     this.town = buildPreviewTown(this.scene, shadows);
     this.shadows = shadows;
     this.companions = new CompanionLayer(this.scene, shadows, this.town.landmarks);
+    this.posters = new PosterWall(this.scene, shadows, new Vector3(5.6, 0, 2.2), Math.atan2(-5.6, -2.2) + Math.PI); // posters face the plaza
     this.agent = new AutonomousAgentPreview(this.scene, shadows, this.town.landmarks);
 
     this.overlay = new PreviewOverlay({
@@ -295,6 +298,7 @@ export class AutonomousTownPreviewScene implements GameScene {
   private applyServerState(state: WorldState, config?: BrainConfigPublic): void {
     for (const place of state.places || []) addCustomPlace(this.scene, this.town, this.shadows, place);
     this.companions.sync(state.companions || []);
+    this.posters.sync((state.creations || []).filter((c) => c.kind === "Made by Kiwi" || c.kind === "Commission").map((c) => ({ title: c.title, url: c.url, kind: c.kind })));
     this.agent.syncFromServer(state.agent.location, state.agent.thought);
     this.overlay.syncWorldState(state, config);
   }
@@ -360,7 +364,9 @@ export class AutonomousTownPreviewScene implements GameScene {
             this.cycleSkyMood();
             break;
           default:
-            if (this.town.landmarks[meta.interactive]) {
+            if (String(meta.interactive).startsWith("poster:")) {
+              window.open(String(meta.interactive).slice(7), "_blank", "noopener");
+            } else if (this.town.landmarks[meta.interactive]) {
               this.focusLandmark(meta.interactive);
               this.overlay.highlightLandmark(meta.interactive);
             }
