@@ -12,6 +12,7 @@ const DAILY_CAP = Number(process.env.NOTIFY_DAILY_CAP) || 25;
 const MIN_GAP_MIN = {
   creation: 20,
   idea: 60,
+  product: 30,
   want: 60,
   promise: 30,
   sale: 10,

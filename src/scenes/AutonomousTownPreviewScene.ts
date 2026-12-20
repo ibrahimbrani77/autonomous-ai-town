@@ -160,6 +160,20 @@ export class AutonomousTownPreviewScene implements GameScene {
     this.agent = new AutonomousAgentPreview(this.scene, shadows, this.town.landmarks);
 
     this.overlay = new PreviewOverlay({
+      onOwnerAction: async (path, body, token) => {
+        if (!token) return { ok: false, message: "Enter the admin token in the field below first." };
+        try {
+          const res = await fetch(path, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-admin-token": token },
+            body: JSON.stringify(body),
+          });
+          const data = (await res.json().catch(() => ({}))) as { message?: string; error?: string };
+          return { ok: res.ok, message: data.message || data.error || (res.ok ? "Done." : "Something went wrong.") };
+        } catch {
+          return { ok: false, message: "Network error." };
+        }
+      },
       onLikeDiary: async (id) => {
         await fetch("/api/diary/like", {
           method: "POST",

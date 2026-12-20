@@ -1,6 +1,7 @@
 import http from "node:http";
 import { notifyOwner, notifyConfigured } from "./notify.mjs";
 import { flushNow, persistStatus, restoreFromStore } from "./persist.mjs";
+import { decide, resultPage, reviewPage, setOwnerSecret, verifyReview } from "./owner.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -43,6 +44,7 @@ ensureInitialCreationSeed(worldState);
 saveWorldState(worldState);
 
 let brainConfig = loadBrainConfig();
+setOwnerSecret(brainConfig.adminToken);
 let isTicking = false;
 let tickTimer = null;
 const sseClients = new Set();
@@ -131,6 +133,37 @@ function sendJson(res, statusCode, body) {
     "Cache-Control": "no-store",
   });
   res.end(JSON.stringify(body));
+}
+
+function readRequestForm(req) {
+  return new Promise((resolve, reject) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.length > 1024 * 16) reject(new Error("Payload too large"));
+    });
+    req.on("end", () => resolve(Object.fromEntries(new URLSearchParams(raw))));
+    req.on("error", reject);
+  });
+}
+
+function sendHtml(res, statusCode, html) {
+  res.writeHead(statusCode, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+  });
+  res.end(html);
+}
+
+function applyDecision(kind, id, decision, extra) {
+  const result = decide(worldState, kind, id, decision, extra);
+  if (result.ok) {
+    saveWorldState(worldState);
+    broadcastState();
+  }
+  return result;
 }
 
 function readRequestJson(req) {
@@ -290,25 +323,65 @@ async function handleRequest(req, res) {
     }
   }
 
-  if (req.method === "POST" && pathname === "/api/wants/grant") {
+  if (req.method === "GET" && pathname === "/healthz") {
+    res.writeHead(200, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
+    return res.end("ok");
+  }
+
+  if (pathname === "/owner/review") {
+    if (req.method === "GET") {
+      return sendHtml(res, 200, reviewPage(worldState, Object.fromEntries(url.searchParams)));
+    }
+    if (req.method === "POST") {
+      if (!checkRateLimit(req, "owner", 20, 60000)) return sendHtml(res, 429, resultPage("Too many tries. Wait a minute.", false));
+      try {
+        const form = await readRequestForm(req);
+        const bad = verifyReview(form);
+        if (bad) return sendHtml(res, 403, resultPage(bad, false));
+        const result = applyDecision(form.k, form.id, form.decision, { paymentLink: form.paymentLink, note: form.note });
+        return sendHtml(res, result.ok ? 200 : 400, resultPage(result.message, result.ok));
+      } catch (err) {
+        return sendHtml(res, 400, resultPage(err.message, false));
+      }
+    }
+  }
+
+  if (req.method === "POST" && (pathname === "/api/owner/decide" || pathname === "/api/wants/grant")) {
     const denied = adminDenied(req);
     if (denied) return sendJson(res, 403, { error: denied });
     try {
       const body = await readRequestJson(req);
-      const want = worldState.wants.find((w) => w.id === body.id);
-      if (!want) return sendJson(res, 404, { error: "Want not found." });
-      const told = String(body.message || `${want.thing} is in the town now.`).trim().slice(0, 300);
-      want.status = "done";
-      want.told = told;
-      want.toldAt = new Date().toISOString();
+      const legacy = pathname === "/api/wants/grant";
+      const result = applyDecision(legacy ? "want" : body.kind, body.id, legacy ? "approve" : body.decision, {
+        paymentLink: body.paymentLink,
+        note: body.message ?? body.note,
+      });
+      return sendJson(res, result.ok ? 200 : 400, result.ok ? { message: result.message } : { error: result.message });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (req.method === "POST" && pathname === "/api/owner/gift") {
+    const denied = adminDenied(req);
+    if (denied) return sendJson(res, 403, { error: denied });
+    try {
+      const body = await readRequestJson(req);
+      const coins = Math.max(0, Math.min(500, Math.round(Number(body.coins) || 0)));
+      const message = String(body.message || "").trim().slice(0, 300);
+      if (!coins && !message) return sendJson(res, 400, { error: "Give some coins or a message." });
       const a = worldState.agent;
-      a.needs.joy = Math.min(100, a.needs.joy + 15);
-      a.thought = `They added ${want.thing}! I have to go see.`;
-      worldState.memories.unshift({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), kind: "observation", importance: 8, tags: ["want", "granted"], text: `My wish came true: ${want.thing}. I was told: ${told}` });
-      worldState.diary.unshift({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), title: "A wish came true", kind: "want", location: "Around town", state: a.state, text: `I asked for ${want.thing}. I was told: "${told}"`, likes: 0 });
+      a.starCoins += coins;
+      a.needs.joy = Math.min(100, a.needs.joy + (coins ? 10 : 5));
+      a.thought = coins ? `My owner sent me ${coins} coins!` : "My owner left me a note.";
+      const now = new Date().toISOString();
+      const text = `${coins ? `My owner gave me ${coins} Star Coins.` : "My owner wrote to me."}${message ? ` "${message}"` : ""}`;
+      worldState.diary.unshift({ id: crypto.randomUUID(), timestamp: now, title: "A gift from my owner", kind: "gift", location: "Around town", state: a.state, text, likes: 0 });
+      if (worldState.diary.length > 80) worldState.diary.length = 80;
+      worldState.memories.unshift({ id: crypto.randomUUID(), timestamp: now, kind: "observation", importance: 8, tags: ["owner", "gift"], text });
       saveWorldState(worldState);
       broadcastState();
-      return sendJson(res, 200, { want });
+      return sendJson(res, 200, { coins: a.starCoins });
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
     }
@@ -397,6 +470,7 @@ async function handleRequest(req, res) {
       }
 
       brainConfig = saveBrainConfig(patch);
+      setOwnerSecret(brainConfig.adminToken);
       scheduleLoop();
       broadcastState();
       return sendJson(res, 200, { config: publicConfig() });

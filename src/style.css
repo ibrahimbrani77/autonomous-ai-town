@@ -917,3 +917,13 @@ body {
 .visitor-row { display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; color: #e2e8f0; padding: 4px 2px; border-bottom: 1px solid rgba(255,255,255,.06); }
 .drive-row.low .drive-fill { background: #f87171; }
 .bottom-dock { flex-wrap: wrap; justify-content: center; max-width: calc(100vw - 24px); border-radius: 22px; }
+
+/* Owner panel & real shop */
+.owner-panel { border: 1px solid rgba(252,211,77,.25); border-radius: 12px; padding: 10px; }
+.owner-input { width: 100%; box-sizing: border-box; margin-top: 6px; border: 1px solid rgba(255,255,255,.14); background: rgba(15,23,42,.85); color: #f8fafc; border-radius: 8px; padding: 7px 9px; font-size: 12px; }
+.owner-actions { display: flex; gap: 6px; margin-top: 8px; }
+.mini-btn.ghost { background: transparent; color: #fca5a5; border-color: rgba(252,165,165,.35); }
+.owner-gift { display: flex; gap: 6px; margin-top: 10px; }
+.owner-gift input { min-width: 0; flex: 1; border: 1px solid rgba(255,255,255,.14); background: rgba(15,23,42,.85); color: #f8fafc; border-radius: 8px; padding: 6px 8px; font-size: 12px; }
+.owner-gift input[type="number"] { flex: 0 0 72px; }
+.buy-btn { display: inline-block; margin-top: 8px; padding: 6px 12px; text-decoration: none; }

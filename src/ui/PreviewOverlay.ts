@@ -9,6 +9,7 @@ import { CreationsStudio } from "./CreationsStudio";
 export interface PreviewOverlayCallbacks {
   onSendOffering: (message: string, name: string) => Promise<void>;
   onLikeDiary: (id: string) => Promise<void>;
+  onOwnerAction: (path: string, body: Record<string, unknown>, token: string) => Promise<{ ok: boolean; message: string }>;
   onTriggerThink: () => Promise<void>;
   onBuildNewSite: (topic: string) => Promise<WorldCreationItem | null>;
   onBuyShopItem: (itemId: string) => Promise<void>;
@@ -87,6 +88,8 @@ export class PreviewOverlay {
   private readonly clockText: HTMLSpanElement;
   private readonly nowCard: HTMLDivElement;
   private readonly lifeBox: HTMLDivElement;
+  private readonly ownerBox: HTMLDivElement;
+  private readonly ownerToast: HTMLSpanElement;
   private diaryFilter = "all";
   private lastState: WorldState | null = null;
   private readonly studio: CreationsStudio;
@@ -215,6 +218,17 @@ export class PreviewOverlay {
         </div>
 
         <div class="tab-pane" data-pane="config">
+          <section class="sidebar-section owner-panel">
+            <span class="section-label">Owner · waiting for you</span>
+            <p class="hint">Uses the admin token below. Approving a product needs your own payment link (Stripe, Gumroad, Ko-fi).</p>
+            <div data-role="owner"></div>
+            <form class="owner-gift" data-role="gift">
+              <input type="number" min="0" max="500" placeholder="Coins" data-role="gift-coins" aria-label="Coins to give" />
+              <input type="text" maxlength="300" placeholder="A note for Kiwi" data-role="gift-msg" aria-label="Note for Kiwi" />
+              <button type="submit" class="mini-btn">Give</button>
+            </form>
+            <span class="sent-toast hidden" data-role="owner-toast"></span>
+          </section>
           <form class="config-form" data-role="config-form">
             <label class="field">
               <span>AI Brain Provider</span>
@@ -299,6 +313,45 @@ export class PreviewOverlay {
     this.clockText = this.root.querySelector('[data-role="clock"]')!;
     this.nowCard = this.root.querySelector('[data-role="now"]')!;
     this.lifeBox = this.root.querySelector('[data-role="life"]')!;
+    this.ownerBox = this.root.querySelector('[data-role="owner"]')!;
+    this.ownerToast = this.root.querySelector('[data-role="owner-toast"]')!;
+
+    const ownerToken = () => {
+      const typed = this.adminTokenInput.value.trim();
+      if (typed) sessionStorage.setItem("kiwi-admin", typed);
+      return typed || sessionStorage.getItem("kiwi-admin") || "";
+    };
+    const showOwner = (msg: string) => {
+      this.ownerToast.textContent = msg;
+      this.ownerToast.classList.remove("hidden");
+      window.setTimeout(() => this.ownerToast.classList.add("hidden"), 4000);
+    };
+    this.ownerBox.addEventListener("click", async (event) => {
+      const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-decide]");
+      if (!btn) return;
+      const card = btn.closest<HTMLElement>("[data-kind]")!;
+      const link = card.querySelector<HTMLInputElement>("[data-role='pay-link']")?.value.trim() || "";
+      const note = card.querySelector<HTMLInputElement>("[data-role='owner-note']")?.value.trim() || "";
+      btn.disabled = true;
+      const r = await callbacks.onOwnerAction(
+        "/api/owner/decide",
+        { kind: card.dataset.kind, id: card.dataset.id, decision: btn.dataset.decide, paymentLink: link, note },
+        ownerToken()
+      );
+      btn.disabled = false;
+      showOwner(r.message);
+    });
+    this.root.querySelector<HTMLFormElement>('[data-role="gift"]')!.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const coinsEl = this.root.querySelector<HTMLInputElement>('[data-role="gift-coins"]')!;
+      const msgEl = this.root.querySelector<HTMLInputElement>('[data-role="gift-msg"]')!;
+      const r = await callbacks.onOwnerAction("/api/owner/gift", { coins: Number(coinsEl.value) || 0, message: msgEl.value }, ownerToken());
+      if (r.ok) {
+        coinsEl.value = "";
+        msgEl.value = "";
+      }
+      showOwner(r.message);
+    });
     this.nameInput.value = localStorage.getItem("kiwi-visitor-name") || "";
 
     this.root.querySelectorAll<HTMLButtonElement>("[data-filter]").forEach((chip, _i, all) => {
@@ -469,6 +522,7 @@ export class PreviewOverlay {
     this.renderDiary(state);
     this.renderNow(state);
     this.renderLife(state);
+    if (!this.ownerBox.contains(document.activeElement)) this.renderOwner(state);
     this.clockText.textContent = state.town ? `${state.town.isNight ? "☾" : "☀"} ${state.town.time}` : "";
 
     // Needs
@@ -609,6 +663,56 @@ export class PreviewOverlay {
     }
   }
 
+  private renderOwner(state: WorldState): void {
+    const box = this.ownerBox;
+    box.innerHTML = "";
+    const products = (state.products || []).filter((p) => p.status === "proposed");
+    const wants = (state.wants || []).filter((w) => w.status === "waiting");
+    if (!products.length && !wants.length) {
+      box.append(el("div", "hint", "Nothing waiting."));
+      return;
+    }
+    const buttons = () => {
+      const row = el("div", "owner-actions");
+      const yes = el("button", "mini-btn", "Approve");
+      yes.type = "button";
+      yes.dataset.decide = "approve";
+      const no = el("button", "mini-btn ghost", "Decline");
+      no.type = "button";
+      no.dataset.decide = "reject";
+      row.append(yes, no);
+      return row;
+    };
+    const noteInput = () => {
+      const i = el("input", "owner-input");
+      i.dataset.role = "owner-note";
+      i.placeholder = "Note for Kiwi (optional)";
+      i.maxLength = 300;
+      return i;
+    };
+    for (const p of products) {
+      const card = el("div", "diary-entry");
+      card.dataset.kind = "product";
+      card.dataset.id = p.id;
+      card.append(el("div", "diary-entry-meta", `wants to sell · $${p.priceUsd}`), el("div", "diary-entry-text", p.title), el("div", "decision-reasoning", p.description));
+      const pay = el("input", "owner-input");
+      pay.type = "url";
+      pay.dataset.role = "pay-link";
+      pay.placeholder = "https:// your payment link";
+      card.append(pay, noteInput(), buttons());
+      box.append(card);
+    }
+    for (const w of wants) {
+      const card = el("div", "diary-entry");
+      card.dataset.kind = "want";
+      card.dataset.id = w.id;
+      card.append(el("div", "diary-entry-meta", "wishes for"), el("div", "diary-entry-text", w.thing));
+      if (w.why) card.append(el("div", "decision-reasoning", w.why));
+      card.append(noteInput(), buttons());
+      box.append(card);
+    }
+  }
+
   private renderLife(state: WorldState): void {
     const box = this.lifeBox;
     box.innerHTML = "";
@@ -618,6 +722,22 @@ export class PreviewOverlay {
       box.append(sec);
       return sec;
     };
+
+    const products = (state.products || []).filter((p) => p.status !== "declined");
+    const shopSec = section("Kiwi's shop");
+    if (!products.length) shopSec.append(el("div", "hint", "Nothing for sale yet. Kiwi proposes things; the owner approves them."));
+    for (const p of products.slice(0, 8)) {
+      const card = el("div", "diary-entry");
+      card.append(el("div", "diary-entry-meta", p.status === "live" ? `$${p.priceUsd}` : "waiting for the owner's OK"), el("div", "diary-entry-text", p.title), el("div", "decision-reasoning", p.description));
+      if (p.status === "live" && /^https:\/\//.test(p.paymentLink)) {
+        const buy = el("a", "primary-btn buy-btn", "Buy / support Kiwi");
+        buy.href = p.paymentLink;
+        buy.target = "_blank";
+        buy.rel = "noopener noreferrer";
+        card.append(buy);
+      }
+      shopSec.append(card);
+    }
 
     const threads = state.threads || [];
     const kindLabel: Record<string, string> = { making: "making", looking_into: "looking into", promise: "promised" };

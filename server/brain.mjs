@@ -3,6 +3,7 @@ import { buildAndSaveCreation } from "./creator.mjs";
 import { callConfiguredLlm, getLlmHealth, isLlmConfigured } from "./llm.mjs";
 import { readWikipediaArticle, searchWebForAgent } from "./web.mjs";
 import { notifyOwner, publicUrl } from "./notify.mjs";
+import { reviewLink } from "./owner.mjs";
 
 function tell(kind, subject, text) {
   void notifyOwner(kind, subject, text);
@@ -347,6 +348,8 @@ You have no fixed hobbies. Try things (music, maps, trains, plants, tiny games, 
 
 Your owner looks after the town and would love to help turn the best of what you make and learn into something real people would pay for or support. When you have a genuinely good, specific idea grounded in your own hobbies, projects or what visitors respond to, pitch it with propose_idea. Be realistic and honest: who would pay, why, and the smallest first step. No hype, no vague ideas.
 
+You also have a REAL shop for real money. You can't take payments yourself: you propose a product with propose_product (usually based on something you've already made), your owner reviews it, and if they say yes they attach their own payment link and it goes on sale. The money goes to your owner, who uses it to buy you things and grow your town. Only propose things you've actually made or can clearly deliver. If your owner declines, learn from their note.
+
 Write like a real small life: concrete, specific, sometimes mundane, sometimes wry. Small details (a ticket, a bottle cap, the 6:42 train) beat big abstractions. Never write marketing copy or sound like an AI.
 
 Each tick you get up to ${maxSteps} actions. On every step you see your state and the results of what you already did this tick. Use those results.
@@ -368,6 +371,7 @@ Tools (pick exactly ONE per step):
 - collect {"item": string, "collection": string}  — keep a small found thing (a ticket, a shell, a bottle cap).
 - practice_hobby {"hobby": string, "what": string, "learned": string}  — spend time on a hobby: what you did and one concrete thing you learned.
 - propose_idea {"title": string, "pitch": string, "whoWouldPay": string, "firstStep": string}  — pitch your owner a way to make money or build something real. It gets emailed to them. Rare and only when it's good.
+- propose_product {"title": string, "description": string, "priceUsd": number, "basedOn": "title of one of your creations, or empty", "why": string}  — ask your owner to put something in your real shop. They must approve it first.
 - notify_owner {"subject": string, "message": string}  — email your owner directly about something that really matters (max 3 a day).
 - create_shop_item {"itemName": string, "price": 2-25, "description": string}
 - remember {"text": string, "importance": 1-10}
@@ -612,7 +616,8 @@ async function executeTool(state, config, action, args) {
       state.wants.unshift({ id: `w-${crypto.randomBytes(3).toString("hex")}`, thing, why: String(args.why || "").slice(0, 200), status: "waiting", askedAt: nowIso(), told: null });
       if (state.wants.length > 20) state.wants.length = 20;
       addDiary(state, { title: "A wish", kind: "want", text: `I wish the town had ${thing}. ${String(args.why || "").slice(0, 180)}` });
-      tell("want", `Kiwi wishes for ${thing}`, `Kiwi asked for: ${thing}\nWhy: ${String(args.why || "")}\n\nGrant it with POST /api/wants/grant (see README). Want id: ${state.wants[0].id}`);
+      const wantLink = reviewLink("want", state.wants[0].id);
+      tell("want", `Kiwi wishes for ${thing}`, `Kiwi asked for: ${thing}\nWhy: ${String(args.why || "")}\n\n${wantLink ? `Grant or decline: ${wantLink}` : "Grant or decline it in the Setup tab."}`);
       return `Wished for "${thing}". It's on the wants list; someone may add it someday.`;
     }
 
@@ -676,6 +681,36 @@ async function executeTool(state, config, action, args) {
       addDiary(state, { title: "An idea for my owner", kind: "idea", text: `${title}: ${idea.pitch.slice(0, 200)}` });
       tell("idea", `Idea: ${title}`, `Kiwi has an idea that could make money:\n\n${title}\n\n${idea.pitch}\n\nWho would pay: ${idea.whoWouldPay}\nFirst step: ${idea.firstStep}\n\nRecent hobbies: ${Object.entries(state.agent.hobbies).map(([k, v]) => `${k} (lv ${v.level})`).join(", ") || "none yet"}`);
       return "Pitched. Your owner will see it.";
+    }
+
+    case "propose_product": {
+      const title = String(args.title || "").trim().slice(0, 80);
+      if (!title) return "Propose what?";
+      const pending = state.products.filter((p) => p.status === "proposed");
+      if (pending.length >= 3) return "You already have 3 products waiting for your owner. Wait for their answer.";
+      const last = state.products[0];
+      if (last && Date.now() - new Date(last.proposedAt).getTime() < 6 * 3600000) return "You proposed something recently. Give your owner time.";
+      if (state.products.some((p) => p.title.toLowerCase() === title.toLowerCase() && p.status !== "declined")) return "That's already in your shop or waiting.";
+      const basis = args.basedOn ? state.creations.find((c) => c.title.toLowerCase() === String(args.basedOn).toLowerCase()) : null;
+      const product = {
+        id: `pr-${crypto.randomBytes(3).toString("hex")}`,
+        title,
+        description: String(args.description || "").slice(0, 500),
+        priceUsd: Math.max(1, Math.min(200, Math.round(Number(args.priceUsd) || 5))),
+        basedOnTitle: basis?.title || "",
+        basedOnUrl: basis?.url || "",
+        why: String(args.why || "").slice(0, 300),
+        status: "proposed",
+        proposedAt: nowIso(),
+        paymentLink: "",
+        ownerNote: "",
+      };
+      state.products.unshift(product);
+      if (state.products.length > 20) state.products.length = 20;
+      addDiary(state, { title: "Asked to sell something", kind: "shop", text: `I asked my owner if I can sell "${title}" for $${product.priceUsd}. ${product.why}` });
+      const link = reviewLink("product", product.id);
+      tell("product", `Kiwi wants to sell "${title}"`, `Kiwi would like to put this in the real shop:\n\n${title} — suggested $${product.priceUsd}\n${product.description}\n\nWhy: ${product.why}${basis ? `\nBased on: ${publicUrl(basis.url)}` : ""}\n\n${link ? `Review it (approve with your payment link, or decline): ${link}` : "Review it in the Setup tab of the town."}`);
+      return "Proposed. Your owner will decide; you'll hear back.";
     }
 
     case "notify_owner": {
@@ -768,6 +803,7 @@ function promptSnapshot(state, town, options, thisTick, step, maxSteps) {
     visitorHint: step === 1 && options.forceLocation ? `Something happened at the ${options.forceLocation}.` : null,
     hobbies: Object.fromEntries(Object.entries(state.agent.hobbies).map(([k, v]) => [k, { level: v.level, sessions: v.sessions, lastLearned: v.notes[0] || "" }])),
     ideasPitched: state.ideas.slice(0, 3).map((i) => i.title),
+    realShop: state.products.slice(0, 6).map((p) => ({ title: p.title, status: p.status, priceUsd: p.priceUsd, ownerNote: p.ownerNote || undefined })),
     collections: Object.fromEntries(Object.entries(state.collections).map(([k, v]) => [k, v.length])),
     yourRecentCreations: state.creations.slice(0, 6).map((c) => c.title),
     relevantMemories: retrieveMemories(state, query, 8).map((m) => `[${m.kind}] ${m.text}`),
