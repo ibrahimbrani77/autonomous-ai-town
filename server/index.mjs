@@ -66,7 +66,7 @@ function checkRateLimit(req, bucket, maxHits = 8, windowMs = 60000) {
 }
 
 function publicConfig() {
-  return { ...sanitizePublicConfig(brainConfig), brainHealth: getLlmHealth(), emailAlerts: notifyConfigured(), memory: persistStatus(), uptime };
+  return { ...sanitizePublicConfig(brainConfig), brainHealth: getLlmHealth(), emailAlerts: notifyConfigured(), social: socialConfigured(), webSearch: Boolean(process.env.BRAVE_API_KEY), memory: persistStatus(), uptime };
 }
 
 function broadcastState() {
