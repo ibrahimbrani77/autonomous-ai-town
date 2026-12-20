@@ -20,16 +20,17 @@ export function createDefaultState() {
       petName: "Mochi",
       goal: "Save 30 Star Coins for a midnight railway ticket & build 5 tiny web toys",
       plan: "",
-      starCoins: 8,
+      starCoins: 20,
       location: "plaza",
       state: "Exploring",
       thought: "Waking up in town — checking memories and planning today's little projects.",
-      drives: {
-        energy: 86,
-        curiosity: 74,
-        creativity: 80,
-        social: 62,
-      },
+      needs: { fullness: 70, energy: 86, wonder: 74, joy: 68, calm: 64 },
+      mood: "content",
+      question: "Would the midnight train feel different if I paid for the ticket myself?",
+      latestChange: null,
+      asleep: false,
+      lastDreamDate: "",
+      moodHistory: [],
       interests: {
         "Generative Shaders": 78,
         "Miniature Trains": 64,
@@ -70,6 +71,11 @@ export function createDefaultState() {
     offerings: [],
     creations: [],
     decisionLog: [],
+    threads: [],
+    wants: [],
+    visitors: {},
+    collections: {},
+    town: null,
     shopItems: [
       {
         id: "sketchbook-01",
@@ -99,21 +105,49 @@ export function createDefaultState() {
 export function loadWorldState() {
   ensureDataDirs();
   if (!fs.existsSync(STATE_FILE)) {
-    const initial = createDefaultState();
+    const initial = migrateState(createDefaultState());
     saveWorldState(initial);
     return initial;
   }
   try {
     const raw = fs.readFileSync(STATE_FILE, "utf8");
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed.decisionLog)) parsed.decisionLog = [];
-    if (typeof parsed.agent?.plan !== "string") parsed.agent.plan = "";
+    migrateState(parsed);
     return parsed;
   } catch {
     const fallback = createDefaultState();
     saveWorldState(fallback);
     return fallback;
   }
+}
+
+/** Brings older saved worlds up to the current shape without losing anything. */
+export function migrateState(st) {
+  const a = st.agent;
+  if (typeof a.plan !== "string") a.plan = "";
+  if (!a.needs) {
+    const d = a.drives || {};
+    a.needs = { fullness: 70, energy: d.energy ?? 80, wonder: d.curiosity ?? 70, joy: 65, calm: 65 };
+  }
+  delete a.drives;
+  a.mood ??= "content";
+  a.question ??= "";
+  a.latestChange ??= null;
+  a.asleep ??= false;
+  a.lastDreamDate ??= "";
+  if (!Array.isArray(a.moodHistory)) a.moodHistory = [];
+  for (const key of ["decisionLog", "threads", "wants", "offerings", "diary", "memories", "creations", "shopItems"]) {
+    if (!Array.isArray(st[key])) st[key] = [];
+  }
+  if (!st.visitors || typeof st.visitors !== "object") st.visitors = {};
+  if (!st.collections || typeof st.collections !== "object") st.collections = {};
+  for (const o of st.offerings) o.name ??= "a visitor";
+  for (const d of st.diary) {
+    d.title ??= d.location || "Around town";
+    d.kind ??= "place";
+    d.likes ??= 0;
+  }
+  return st;
 }
 
 export function saveWorldState(state) {

@@ -11,7 +11,17 @@ import {
   Vector3,
 } from "@babylonjs/core";
 
-export type LandmarkId = "plaza" | "workshop" | "shop" | "shrine" | "pond" | "museum";
+export type LandmarkId =
+  | "plaza"
+  | "workshop"
+  | "shop"
+  | "shrine"
+  | "pond"
+  | "museum"
+  | "cafe"
+  | "library"
+  | "station"
+  | "roost";
 
 export interface TownLandmark {
   id: LandmarkId;
@@ -236,6 +246,76 @@ function addBench(
  * Builds a rich, atmospheric 3D miniature town with cobblestone paths,
  * detailed landmarks, warm lanterns, pond pier, and ambient fireflies.
  */
+interface SimpleBuildingOptions {
+  name: string;
+  position: Vector3;
+  width: number;
+  depth: number;
+  height: number;
+  wallMat: PBRMaterial;
+  roofMat: PBRMaterial;
+  trimMat: PBRMaterial;
+  glowMat: PBRMaterial;
+  signMat: PBRMaterial;
+}
+
+/**
+ * A small cottage-style building that faces the plaza: walls, pyramid roof,
+ * a lit door, two glowing windows and a coloured sign over the door.
+ */
+function addSimpleBuilding(
+  scene: Scene,
+  parent: TransformNode,
+  shadows: ShadowGenerator,
+  o: SimpleBuildingOptions
+): TransformNode {
+  const root = new TransformNode(`${o.name}Root`, scene);
+  root.parent = parent;
+  root.position = o.position.clone();
+  root.rotation.y = Math.atan2(-o.position.x, -o.position.z);
+
+  const walls = MeshBuilder.CreateBox(`${o.name}Walls`, { width: o.width, depth: o.depth, height: o.height }, scene);
+  walls.position.y = o.height / 2;
+  walls.material = o.wallMat;
+
+  const plinth = MeshBuilder.CreateBox(`${o.name}Plinth`, { width: o.width + 0.3, depth: o.depth + 0.3, height: 0.18 }, scene);
+  plinth.position.y = 0.09;
+  plinth.material = o.trimMat;
+
+  const roof = MeshBuilder.CreateCylinder(
+    `${o.name}Roof`,
+    { diameterTop: 0, diameterBottom: Math.max(o.width, o.depth) * 1.5, height: 1.5, tessellation: 4 },
+    scene
+  );
+  roof.rotation.y = Math.PI / 4;
+  roof.position.y = o.height + 0.75;
+  roof.material = o.roofMat;
+
+  const front = o.depth / 2 + 0.03;
+  const door = MeshBuilder.CreateBox(`${o.name}Door`, { width: 0.8, height: 1.35, depth: 0.08 }, scene);
+  door.position = new Vector3(0, 0.68, front);
+  door.material = o.glowMat;
+
+  const windows: Mesh[] = [];
+  for (const side of [-1, 1]) {
+    const win = MeshBuilder.CreateBox(`${o.name}Window${side}`, { width: 0.6, height: 0.55, depth: 0.08 }, scene);
+    win.position = new Vector3(side * (o.width / 2 - 0.65), o.height * 0.62, front);
+    win.material = o.glowMat;
+    windows.push(win);
+  }
+
+  const sign = MeshBuilder.CreateBox(`${o.name}Sign`, { width: Math.min(o.width - 0.4, 1.9), height: 0.32, depth: 0.1 }, scene);
+  sign.position = new Vector3(0, Math.min(o.height - 0.25, 1.75), front + 0.02);
+  sign.material = o.signMat;
+
+  for (const mesh of [walls, plinth, roof, door, sign, ...windows]) {
+    mesh.parent = root;
+    mesh.receiveShadows = true;
+    shadows.addShadowCaster(mesh);
+  }
+  return root;
+}
+
 export function buildPreviewTown(
   scene: Scene,
   shadows: ShadowGenerator
@@ -906,6 +986,52 @@ export function buildPreviewTown(
     });
   }
 
+  // Everyday places: cafe, library, railway station, and Kiwi's roost
+  const roseGlowMat = makePbr(scene, "roseGlowMat", new Color3(1.0, 0.55, 0.6), 0.2, 0, new Color3(0.95, 0.35, 0.45));
+  const brickMat = makePbr(scene, "brickMat", new Color3(0.52, 0.27, 0.22), 0.86, 0.03);
+  const slateMat = makePbr(scene, "slateMat", new Color3(0.2, 0.23, 0.3), 0.7, 0.1);
+
+  const cafeRoot = addSimpleBuilding(scene, root, shadows, {
+    name: "cafe", position: new Vector3(-11.2, 0, -0.6), width: 3.4, depth: 2.8, height: 2.3,
+    wallMat: creamWallMat, roofMat: terracottaMat, trimMat: woodMat, glowMat: warmLanternMat, signMat: roseGlowMat,
+  });
+  const libraryRoot = addSimpleBuilding(scene, root, shadows, {
+    name: "library", position: new Vector3(0, 0, -11), width: 4.4, depth: 3.0, height: 2.9,
+    wallMat: stoneMat, roofMat: slateMat, trimMat: darkIronMat, glowMat: warmLanternMat, signMat: violetGlowMat,
+  });
+  const stationRoot = addSimpleBuilding(scene, root, shadows, {
+    name: "station", position: new Vector3(11.4, 0, -0.6), width: 3.8, depth: 2.6, height: 2.5,
+    wallMat: brickMat, roofMat: slateMat, trimMat: darkIronMat, glowMat: warmLanternMat, signMat: cyanScreenMat,
+  });
+  const roostRoot = addSimpleBuilding(scene, root, shadows, {
+    name: "roost", position: new Vector3(-4.6, 0, 11.6), width: 2.4, depth: 2.2, height: 1.9,
+    wallMat: lightWoodMat, roofMat: tealCanvasMat, trimMat: woodMat, glowMat: warmLanternMat, signMat: warmLanternMat,
+  });
+
+  // A short stretch of track beside the station for the midnight train
+  for (const offset of [-0.55, 0.55]) {
+    const rail = MeshBuilder.CreateBox(`stationRail${offset}`, { width: 0.08, height: 0.08, depth: 12 }, scene);
+    rail.position = new Vector3(13.9 + offset, 0.1, -0.6);
+    rail.material = darkIronMat;
+    rail.parent = root;
+  }
+  for (let i = 0; i < 16; i++) {
+    const sleeper = MeshBuilder.CreateBox(`stationSleeper${i}`, { width: 1.6, height: 0.06, depth: 0.22 }, scene);
+    sleeper.position = new Vector3(13.9, 0.05, -6.2 + i * 0.75);
+    sleeper.material = woodMat;
+    sleeper.parent = root;
+  }
+
+  addCobblePath(scene, root, cobbleMat, new Vector3(0, 0, 0), new Vector3(-9.2, 0, -0.4), 8);
+  addCobblePath(scene, root, cobbleMat, new Vector3(0, 0, 0), new Vector3(0, 0, -9.2), 8);
+  addCobblePath(scene, root, cobbleMat, new Vector3(0, 0, 0), new Vector3(9.4, 0, -0.4), 8);
+  addCobblePath(scene, root, cobbleMat, new Vector3(0, 0, 0), new Vector3(-3.8, 0, 9.8), 8);
+
+  tagInteractive(cafeRoot, "cafe", "Lantern Cafe · Where Kiwi eats");
+  tagInteractive(libraryRoot, "library", "Town Library · Quiet reading");
+  tagInteractive(stationRoot, "station", "Railway Station · The midnight train leaves from here");
+  tagInteractive(roostRoot, "roost", "Kiwi's Roost · Home, and where Kiwi sleeps");
+
   // Tag landmarks for direct 3D hover & click interactivity
   tagInteractive(monumentBase, "plaza", "Plaza Monument · Click to switch sky mood");
   tagInteractive(plazaCore, "plaza", "Plaza Monument · Click to switch sky mood");
@@ -952,6 +1078,30 @@ export function buildPreviewTown(
       label: "Town Museum",
       standPosition: new Vector3(5.1, 0.05, 3.8),
       lookAt: new Vector3(8.2, 1.4, 5.6),
+    },
+    cafe: {
+      id: "cafe",
+      label: "Lantern Cafe",
+      standPosition: new Vector3(-8.9, 0.05, -0.5),
+      lookAt: new Vector3(-11.2, 1.2, -0.6),
+    },
+    library: {
+      id: "library",
+      label: "Town Library",
+      standPosition: new Vector3(0, 0.05, -8.8),
+      lookAt: new Vector3(0, 1.4, -11),
+    },
+    station: {
+      id: "station",
+      label: "Railway Station",
+      standPosition: new Vector3(9.1, 0.05, -0.5),
+      lookAt: new Vector3(11.4, 1.2, -0.6),
+    },
+    roost: {
+      id: "roost",
+      label: "Kiwi's Roost",
+      standPosition: new Vector3(-3.9, 0.05, 9.6),
+      lookAt: new Vector3(-4.6, 1.0, 11.6),
     },
   };
 

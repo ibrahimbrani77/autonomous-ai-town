@@ -160,11 +160,18 @@ export class AutonomousTownPreviewScene implements GameScene {
     this.agent = new AutonomousAgentPreview(this.scene, shadows, this.town.landmarks);
 
     this.overlay = new PreviewOverlay({
-      onSendOffering: async (message) => {
+      onLikeDiary: async (id) => {
+        await fetch("/api/diary/like", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id }),
+        });
+      },
+      onSendOffering: async (message, name) => {
         const res = await fetch("/api/offerings", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message }),
+          body: JSON.stringify({ message, name }),
         });
         if (res.ok) {
           const data = (await res.json()) as { state: WorldState };
@@ -329,6 +336,13 @@ export class AutonomousTownPreviewScene implements GameScene {
             break;
           case "plaza":
             this.cycleSkyMood();
+            break;
+          case "cafe":
+          case "library":
+          case "station":
+          case "roost":
+            this.focusLandmark(meta.interactive);
+            this.overlay.highlightLandmark(meta.interactive);
             break;
         }
       }

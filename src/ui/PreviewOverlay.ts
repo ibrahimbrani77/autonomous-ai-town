@@ -7,7 +7,8 @@ import { LandmarkId } from "../world/TownBuilder";
 import { CreationsStudio } from "./CreationsStudio";
 
 export interface PreviewOverlayCallbacks {
-  onSendOffering: (message: string) => Promise<void>;
+  onSendOffering: (message: string, name: string) => Promise<void>;
+  onLikeDiary: (id: string) => Promise<void>;
   onTriggerThink: () => Promise<void>;
   onBuildNewSite: (topic: string) => Promise<WorldCreationItem | null>;
   onBuyShopItem: (itemId: string) => Promise<void>;
@@ -24,7 +25,37 @@ const LOCATION_LABELS: Record<LandmarkId, string> = {
   shrine: "Visitor Shrine",
   pond: "Quiet Pond",
   museum: "Town Museum",
+  cafe: "Lantern Cafe",
+  library: "Town Library",
+  station: "Railway Station",
+  roost: "Kiwi's Roost",
 };
+
+const NEED_LABELS: Array<[keyof WorldState["agent"]["needs"], string]> = [
+  ["fullness", "Fullness"],
+  ["energy", "Energy"],
+  ["wonder", "Wonder"],
+  ["joy", "Joy"],
+  ["calm", "Calm"],
+];
+
+const DIARY_FILTERS: Record<string, (kind: string) => boolean> = {
+  all: () => true,
+  stories: (k) => ["making", "thread", "promise", "reflection", "wonder", "mood"].includes(k),
+  day: (k) => ["place", "food", "rest", "collect", "shop", "pet", "sleep", "dream"].includes(k),
+  visitors: (k) => k === "visitor",
+};
+
+function timeOf(iso: string): string {
+  return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, text?: string): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
 
 /**
  * Minimalist HUD with top-left status pill, centered bottom camera dock,
@@ -52,6 +83,12 @@ export class PreviewOverlay {
   private readonly sentToast: HTMLSpanElement;
   private readonly offeringInput: HTMLInputElement;
   private readonly hoverTip: HTMLDivElement;
+  private readonly nameInput: HTMLInputElement;
+  private readonly clockText: HTMLSpanElement;
+  private readonly nowCard: HTMLDivElement;
+  private readonly lifeBox: HTMLDivElement;
+  private diaryFilter = "all";
+  private lastState: WorldState | null = null;
   private readonly studio: CreationsStudio;
   private readonly landmarkButtons: HTMLButtonElement[];
 
@@ -80,6 +117,8 @@ export class PreviewOverlay {
           <span class="location-text" data-role="location">Central Plaza</span>
           <span class="divider-dot">·</span>
           <span class="chip-coins" data-role="chip-coins">✦ 0</span>
+          <span class="divider-dot">·</span>
+          <span class="chip-clock" data-role="clock">--:--</span>
         </div>
         <div class="status-subrow">
           <button type="button" class="llm-pill fallback" data-role="llm-pill">
@@ -87,6 +126,7 @@ export class PreviewOverlay {
           </button>
         </div>
         <p class="thought-line" data-role="thought">Connecting to companion brain...</p>
+        <div class="now-card" data-role="now"></div>
       </div>
 
       <button type="button" class="sidebar-toggle" data-action="toggle-sidebar">
@@ -104,40 +144,55 @@ export class PreviewOverlay {
         </div>
 
         <div class="sidebar-tabs" role="tablist">
-          <button type="button" class="tab-btn active" data-tab="diary">Diary &amp; Requests</button>
-          <button type="button" class="tab-btn" data-tab="brain">Brain &amp; Memory</button>
-          <button type="button" class="tab-btn" data-tab="config">LLM Setup</button>
+          <button type="button" class="tab-btn active" data-tab="diary">Diary</button>
+          <button type="button" class="tab-btn" data-tab="life">Life</button>
+          <button type="button" class="tab-btn" data-tab="brain">Brain</button>
+          <button type="button" class="tab-btn" data-tab="config">Setup</button>
         </div>
 
         <div class="tab-pane active" data-pane="diary">
           <section class="sidebar-section">
-            <label class="section-label" for="offering-input">Leave a Visitor Request / Offering</label>
-            <form class="offering-form" data-role="form">
-              <input
-                id="offering-input"
-                type="text"
-                maxlength="140"
-                placeholder="Ask Kiwi to build a mini-site or leave a note..."
-                data-role="input"
-              />
-              <button type="submit" class="primary-btn">Send</button>
+            <label class="section-label" for="offering-input">Leave Kiwi a note</label>
+            <p class="hint">Kiwi reads every note. The more of yours Kiwi likes, the more your notes shape what Kiwi does.</p>
+            <form class="offering-form stacked" data-role="form">
+              <input type="text" maxlength="24" placeholder="Your name" data-role="name" aria-label="Your name" />
+              <div class="offering-row">
+                <input
+                  id="offering-input"
+                  type="text"
+                  maxlength="240"
+                  placeholder="A thought, a question, something to make…"
+                  data-role="input"
+                />
+                <button type="submit" class="primary-btn">Leave it</button>
+              </div>
             </form>
-            <span class="sent-toast hidden" data-role="toast">Sent to Visitor Shrine — Kiwi is heading over!</span>
+            <span class="sent-toast hidden" data-role="toast">Left at the shrine. Kiwi will get to it.</span>
           </section>
 
           <section class="sidebar-section diary-section">
             <div class="section-head">
-              <span class="section-label">Persistent Town Diary</span>
-              <button type="button" class="mini-btn" data-action="think-now">Think Now</button>
+              <span class="section-label">Kiwi's diary</span>
+              <button type="button" class="mini-btn" data-action="think-now">Nudge</button>
+            </div>
+            <div class="filter-row" data-role="filters">
+              <button type="button" class="filter-chip active" data-filter="all">all</button>
+              <button type="button" class="filter-chip" data-filter="stories">stories</button>
+              <button type="button" class="filter-chip" data-filter="day">the day</button>
+              <button type="button" class="filter-chip" data-filter="visitors">visitors</button>
             </div>
             <div class="diary-list" data-role="diary"></div>
           </section>
         </div>
 
+        <div class="tab-pane" data-pane="life">
+          <div class="life-box" data-role="life"></div>
+        </div>
+
         <div class="tab-pane" data-pane="brain">
           <section class="sidebar-section">
             <div class="section-head">
-              <span class="section-label">Internal Drives</span>
+              <span class="section-label">Needs</span>
               <button type="button" class="mini-btn" data-action="think-now-2">Step Brain</button>
             </div>
             <div class="drives-grid" data-role="drives"></div>
@@ -209,6 +264,10 @@ export class PreviewOverlay {
         <button type="button" class="dock-btn" data-focus="shrine">Shrine</button>
         <button type="button" class="dock-btn" data-focus="museum">Museum</button>
         <button type="button" class="dock-btn" data-focus="pond">Pond</button>
+        <button type="button" class="dock-btn" data-focus="cafe">Cafe</button>
+        <button type="button" class="dock-btn" data-focus="library">Library</button>
+        <button type="button" class="dock-btn" data-focus="station">Station</button>
+        <button type="button" class="dock-btn" data-focus="roost">Roost</button>
         <span class="dock-sep"></span>
         <button type="button" class="dock-btn" data-action="sky-mood">Sky Mood</button>
         <button type="button" class="dock-btn accent" data-action="shop-modal">Creations</button>
@@ -236,6 +295,29 @@ export class PreviewOverlay {
     this.sentToast = this.root.querySelector('[data-role="toast"]')!;
     this.offeringInput = this.root.querySelector('[data-role="input"]')!;
     this.hoverTip = this.root.querySelector('[data-role="hover-tip"]')!;
+    this.nameInput = this.root.querySelector('[data-role="name"]')!;
+    this.clockText = this.root.querySelector('[data-role="clock"]')!;
+    this.nowCard = this.root.querySelector('[data-role="now"]')!;
+    this.lifeBox = this.root.querySelector('[data-role="life"]')!;
+    this.nameInput.value = localStorage.getItem("kiwi-visitor-name") || "";
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-filter]").forEach((chip, _i, all) => {
+      chip.addEventListener("click", () => {
+        this.diaryFilter = chip.dataset.filter || "all";
+        all.forEach((c) => c.classList.toggle("active", c === chip));
+        if (this.lastState) this.renderDiary(this.lastState);
+      });
+    });
+
+    this.diaryList.addEventListener("click", (event) => {
+      const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-like]");
+      if (!btn || btn.disabled) return;
+      btn.disabled = true;
+      btn.classList.add("liked");
+      const liked = JSON.parse(localStorage.getItem("kiwi-liked") || "[]") as string[];
+      localStorage.setItem("kiwi-liked", JSON.stringify([...liked, btn.dataset.like].slice(-300)));
+      void callbacks.onLikeDiary(btn.dataset.like!);
+    });
     this.landmarkButtons = Array.from(
       this.root.querySelectorAll<HTMLButtonElement>("[data-focus]")
     );
@@ -258,7 +340,7 @@ export class PreviewOverlay {
       const p = this.providerSelect.value;
       if (p === "gemini") {
         if (!this.modelInput.value || this.modelInput.value === "llama3.2" || this.modelInput.value === "gpt-4o-mini") {
-          this.modelInput.value = "gemini-2.5-flash";
+          this.modelInput.value = "gemini-3.6-flash";
         }
       } else if (p === "openai") {
         if (!this.modelInput.value || this.modelInput.value === "llama3.2" || this.modelInput.value.startsWith("gemini")) {
@@ -302,8 +384,10 @@ export class PreviewOverlay {
       event.preventDefault();
       const value = this.offeringInput.value.trim();
       if (!value) return;
+      const name = this.nameInput.value.trim();
+      localStorage.setItem("kiwi-visitor-name", name);
       this.offeringInput.value = "";
-      await callbacks.onSendOffering(value);
+      await callbacks.onSendOffering(value, name);
       this.sentToast.classList.remove("hidden");
       window.setTimeout(() => this.sentToast.classList.add("hidden"), 3200);
     });
@@ -381,42 +465,24 @@ export class PreviewOverlay {
 
     this.studio.syncState(state);
 
-    // Render diary
-    this.diaryList.innerHTML = "";
-    for (const entry of state.diary) {
-      const item = document.createElement("div");
-      item.className = "diary-entry";
-      const meta = document.createElement("div");
-      meta.className = "diary-entry-meta";
-      const time = new Date(entry.timestamp).toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-      });
-      meta.textContent = `${time} · ${entry.location}`;
+    this.lastState = state;
+    this.renderDiary(state);
+    this.renderNow(state);
+    this.renderLife(state);
+    this.clockText.textContent = state.town ? `${state.town.isNight ? "☾" : "☀"} ${state.town.time}` : "";
 
-      const body = document.createElement("div");
-      body.className = "diary-entry-text";
-      body.textContent = entry.text;
-
-      item.append(meta, body);
-      this.diaryList.appendChild(item);
-    }
-
-    // Render drives
+    // Needs
     this.drivesBox.innerHTML = "";
-    const driveEntries: Array<[string, number]> = [
-      ["Energy", state.agent.drives.energy],
-      ["Curiosity", state.agent.drives.curiosity],
-      ["Creativity", state.agent.drives.creativity],
-      ["Social", state.agent.drives.social],
-    ];
-    for (const [label, val] of driveEntries) {
-      const row = document.createElement("div");
-      row.className = "drive-row";
-      row.innerHTML = `
-        <div class="drive-top"><span>${label}</span><span>${val}%</span></div>
-        <div class="drive-track"><div class="drive-fill" style="width:${val}%"></div></div>
-      `;
+    for (const [key, label] of NEED_LABELS) {
+      const val = state.agent.needs?.[key] ?? 0;
+      const row = el("div", `drive-row${val < 25 ? " low" : ""}`);
+      const top = el("div", "drive-top");
+      top.append(el("span", "", label), el("span", "", String(val)));
+      const track = el("div", "drive-track");
+      const fill = el("div", "drive-fill");
+      fill.style.width = `${val}%`;
+      track.append(fill);
+      row.append(top, track);
       this.drivesBox.appendChild(row);
     }
 
@@ -495,6 +561,118 @@ export class PreviewOverlay {
         : "Paste your API key here";
       this.tickInput.value = String(config.tickIntervalSeconds);
       this.browseCheck.checked = config.allowWebBrowse;
+    }
+  }
+
+  private renderNow(state: WorldState): void {
+    const a = state.agent;
+    this.nowCard.innerHTML = "";
+    const mood = el("div", "now-line");
+    mood.append(el("span", "now-label", "mood"), el("span", "", a.asleep ? "asleep" : a.mood || "content"));
+    this.nowCard.append(mood);
+    if (a.question) {
+      const q = el("div", "now-line");
+      q.append(el("span", "now-label", "wondering"), el("span", "", a.question));
+      this.nowCard.append(q);
+    }
+    if (a.latestChange) {
+      const c = el("div", "now-line");
+      c.append(el("span", "now-label", "latest"), el("span", "", a.latestChange.text));
+      if (a.latestChange.because) c.append(el("span", "because", ` · because of ${a.latestChange.because}`));
+      this.nowCard.append(c);
+    }
+  }
+
+  private renderDiary(state: WorldState): void {
+    const liked = new Set(JSON.parse(localStorage.getItem("kiwi-liked") || "[]") as string[]);
+    const keep = DIARY_FILTERS[this.diaryFilter] || DIARY_FILTERS.all;
+    this.diaryList.innerHTML = "";
+    for (const entry of state.diary) {
+      const kind = entry.kind || "place";
+      if (!keep(kind)) continue;
+      const item = el("div", `diary-entry kind-${kind}`);
+      const meta = el("div", "diary-entry-meta", `${timeOf(entry.timestamp)} · ${entry.title || entry.location}`);
+      const body = el("div", "diary-entry-text", entry.text);
+      const foot = el("div", "diary-entry-foot");
+      if (entry.because) foot.append(el("span", "because", `because of ${entry.because}`));
+      const like = el("button", `like-btn${liked.has(entry.id) ? " liked" : ""}`, `♥ ${entry.likes || 0}`);
+      like.type = "button";
+      like.dataset.like = entry.id;
+      like.disabled = liked.has(entry.id);
+      like.setAttribute("aria-label", "Like this entry");
+      foot.append(like);
+      item.append(meta, body, foot);
+      this.diaryList.appendChild(item);
+    }
+    if (!this.diaryList.childElementCount) {
+      this.diaryList.append(el("div", "hint", "Nothing here yet."));
+    }
+  }
+
+  private renderLife(state: WorldState): void {
+    const box = this.lifeBox;
+    box.innerHTML = "";
+    const section = (title: string) => {
+      const sec = el("section", "sidebar-section");
+      sec.append(el("span", "section-label", title));
+      box.append(sec);
+      return sec;
+    };
+
+    const threads = state.threads || [];
+    const kindLabel: Record<string, string> = { making: "making", looking_into: "looking into", promise: "promised" };
+    const threadSec = section("Threads");
+    if (!threads.length) threadSec.append(el("div", "hint", "No threads yet."));
+    for (const t of threads.slice(0, 10)) {
+      const card = el("details", `diary-entry thread-${t.status}`);
+      const sum = el("summary", "thread-summary");
+      sum.append(
+        el("span", "thread-kind", kindLabel[t.kind] || t.kind),
+        el("span", "thread-title", t.title),
+        el("span", "thread-status", t.status === "going" ? (t.versions ? `v${t.versions}` : "going") : t.status)
+      );
+      card.append(sum);
+      if (t.by && t.by !== "self") card.append(el("div", "because", `for ${t.by}${t.dueAt && t.status === "going" ? ` · due ${new Date(t.dueAt).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}` : ""}`));
+      const steps = el("ol", "thread-steps");
+      for (const st of t.steps.slice(-6)) steps.append(el("li", "", `${timeOf(st.at)} · ${st.text}`));
+      card.append(steps);
+      threadSec.append(card);
+    }
+
+    const wantSec = section("Wants");
+    const wants = state.wants || [];
+    if (!wants.length) wantSec.append(el("div", "hint", "Kiwi hasn't asked for anything yet."));
+    for (const w of wants.slice(0, 8)) {
+      const card = el("div", `diary-entry want-${w.status}`);
+      card.append(el("div", "diary-entry-meta", w.status === "done" ? "granted" : "waiting"), el("div", "diary-entry-text", w.thing));
+      if (w.why) card.append(el("div", "decision-reasoning", w.why));
+      if (w.told) card.append(el("div", "because", `was told: ${w.told}`));
+      wantSec.append(card);
+    }
+
+    const visSec = section("Visitors");
+    const visitors = Object.values(state.visitors || {}).sort((x, y) => y.influence - x.influence || y.notes - x.notes);
+    if (!visitors.length) visSec.append(el("div", "hint", "No notes yet. Be the first."));
+    for (const v of visitors.slice(0, 10)) {
+      const row = el("div", "visitor-row");
+      row.append(el("span", "", v.name), el("span", "hint", `${v.notes} notes · ${v.liked} liked · influence ${v.influence}`));
+      visSec.append(row);
+    }
+    const replies = (state.offerings || []).filter((o) => o.reply).slice(0, 5);
+    for (const o of replies) {
+      const card = el("div", "diary-entry");
+      card.append(el("div", "diary-entry-meta", `${o.name} wrote${o.liked ? " · liked" : ""}`), el("div", "diary-entry-text", o.message), el("div", "decision-reasoning", `Kiwi: ${o.reply}`));
+      visSec.append(card);
+    }
+
+    const cols = Object.entries(state.collections || {});
+    if (cols.length) {
+      const colSec = section("Collections");
+      for (const [name, items] of cols) {
+        const card = el("div", "diary-entry");
+        card.append(el("div", "diary-entry-meta", `${name} (${items.length})`), el("div", "diary-entry-text", items.slice(0, 6).join(" · ")));
+        colSec.append(card);
+      }
     }
   }
 

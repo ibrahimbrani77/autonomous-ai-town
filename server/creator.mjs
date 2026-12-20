@@ -43,7 +43,7 @@ export function buildAndSaveCreation({
   const filePath = path.join(CREATIONS_DIR, filename);
 
   const html =
-    typeof customHtml === "string" && customHtml.includes("<html") && customHtml.length < 40000
+    typeof customHtml === "string" && /<html/i.test(customHtml) && customHtml.length < 80000
       ? customHtml
       : generateProceduralMiniSiteHtml(title, promptInspiration, kind);
 

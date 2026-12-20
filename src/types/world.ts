@@ -1,10 +1,58 @@
 import { LandmarkId } from "../world/TownBuilder";
 
-export interface AgentDrives {
+export interface AgentNeeds {
+  fullness: number;
   energy: number;
-  curiosity: number;
-  creativity: number;
-  social: number;
+  wonder: number;
+  joy: number;
+  calm: number;
+}
+
+export interface ThreadStep {
+  at: string;
+  text: string;
+}
+
+export interface LifeThread {
+  id: string;
+  kind: "making" | "looking_into" | "promise";
+  title: string;
+  by: string;
+  startedAt: string;
+  updatedAt: string;
+  dueAt: string | null;
+  status: "going" | "done" | "broken" | "dropped";
+  versions: number;
+  steps: ThreadStep[];
+}
+
+export interface TownWant {
+  id: string;
+  thing: string;
+  why: string;
+  status: "waiting" | "done";
+  askedAt: string;
+  told: string | null;
+  toldAt?: string;
+}
+
+export interface VisitorRecord {
+  name: string;
+  notes: number;
+  liked: number;
+  influence: number;
+  firstAt: string;
+  lastAt: string;
+}
+
+export interface Offering {
+  id: string;
+  name: string;
+  message: string;
+  createdAt: string;
+  read: boolean;
+  reply?: string;
+  liked?: boolean;
 }
 
 export interface WorldDiaryEntry {
@@ -13,6 +61,10 @@ export interface WorldDiaryEntry {
   location: string;
   state: string;
   text: string;
+  title?: string;
+  kind?: string;
+  likes?: number;
+  because?: string | null;
 }
 
 export interface WorldMemoryEntry {
@@ -61,7 +113,12 @@ export interface WorldState {
     location: LandmarkId;
     state: string;
     thought: string;
-    drives: AgentDrives;
+    needs: AgentNeeds;
+    mood?: string;
+    question?: string;
+    asleep?: boolean;
+    latestChange?: { text: string; because: string | null; at: string } | null;
+    moodHistory?: Array<{ t: string; v: number }>;
     interests: Record<string, number>;
     tickCount: number;
     lastTickAt: string;
@@ -71,6 +128,12 @@ export interface WorldState {
   creations: WorldCreationItem[];
   decisionLog: DecisionLogEntry[];
   shopItems: WorldShopItem[];
+  offerings?: Offering[];
+  threads?: LifeThread[];
+  wants?: TownWant[];
+  visitors?: Record<string, VisitorRecord>;
+  collections?: Record<string, string[]>;
+  town?: { time: string; isNight: boolean; tz: string } | null;
 }
 
 export interface BrainConfigPublic {

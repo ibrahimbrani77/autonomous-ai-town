@@ -642,7 +642,7 @@ body {
 
 .sidebar-tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 5px;
   background: rgba(15, 23, 42, 0.72);
   padding: 4px;
@@ -882,3 +882,38 @@ body {
 .decision-error .diary-entry-meta {
   color: #fca5a5;
 }
+
+/* Pino-style life UI */
+.chip-clock { color: #fcd34d; font-variant-numeric: tabular-nums; }
+.now-card { margin-top: 8px; display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: #cbd5e1; }
+.now-card:empty { display: none; }
+.now-line { line-height: 1.4; }
+.now-label { display: inline-block; min-width: 66px; color: #64748b; font-size: 10.5px; }
+.because { color: #f9a8d4; font-size: 11px; }
+.offering-form.stacked { flex-direction: column; }
+.offering-row { display: flex; gap: 7px; }
+.offering-form input[data-role="name"] { flex: none; }
+.filter-row { display: flex; gap: 5px; flex-wrap: wrap; }
+.filter-chip { border: 1px solid rgba(255,255,255,.12); background: transparent; color: #94a3b8; font-size: 11px; padding: 3px 9px; border-radius: 999px; cursor: pointer; }
+.filter-chip.active { background: rgba(249,168,212,.16); border-color: rgba(249,168,212,.45); color: #fce7f3; }
+.diary-entry-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; gap: 8px; }
+.like-btn { margin-left: auto; border: none; background: transparent; color: #64748b; font-size: 11.5px; cursor: pointer; padding: 2px 4px; }
+.like-btn:hover:not(:disabled) { color: #f9a8d4; }
+.like-btn.liked { color: #f472b6; cursor: default; }
+.kind-dream .diary-entry-text, .kind-wonder .diary-entry-text, .kind-mood .diary-entry-text { font-style: italic; }
+.kind-pet { border-left: 2px solid #a78bfa; }
+.kind-visitor { border-left: 2px solid #f9a8d4; }
+.kind-making { border-left: 2px solid #38bdf8; }
+.life-box { display: flex; flex-direction: column; gap: 14px; overflow-y: auto; min-height: 0; padding-right: 2px; }
+.thread-summary { display: flex; gap: 8px; align-items: baseline; cursor: pointer; list-style: none; font-size: 12.5px; }
+.thread-summary::-webkit-details-marker { display: none; }
+.thread-kind { color: #7dd3fc; font-size: 10.5px; min-width: 70px; }
+.thread-title { flex: 1; color: #e2e8f0; }
+.thread-status { color: #94a3b8; font-size: 10.5px; }
+.thread-broken .thread-status { color: #fca5a5; }
+.thread-done .thread-status { color: #6ee7b7; }
+.thread-steps { margin: 8px 0 0; padding-left: 16px; font-size: 11.5px; color: #94a3b8; display: flex; flex-direction: column; gap: 3px; }
+.want-done .diary-entry-meta { color: #6ee7b7; }
+.visitor-row { display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; color: #e2e8f0; padding: 4px 2px; border-bottom: 1px solid rgba(255,255,255,.06); }
+.drive-row.low .drive-fill { background: #f87171; }
+.bottom-dock { flex-wrap: wrap; justify-content: center; max-width: calc(100vw - 24px); border-radius: 22px; }

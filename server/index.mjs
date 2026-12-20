@@ -112,6 +112,15 @@ function scheduleLoop() {
   }, seconds * 1000);
 }
 
+function adminDenied(req) {
+  const token = (brainConfig.adminToken || "").trim();
+  if (!token) return isPublicMode ? "Locked: set the ADMIN_TOKEN env var on the server." : null;
+  const provided = String(req.headers["x-admin-token"] || "");
+  const a = Buffer.from(provided);
+  const b = Buffer.from(token);
+  return a.length === b.length && crypto.timingSafeEqual(a, b) ? null : "Invalid or missing admin token.";
+}
+
 function sendJson(res, statusCode, body) {
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
@@ -229,21 +238,19 @@ async function handleRequest(req, res) {
 
   if (req.method === "POST" && pathname === "/api/offerings") {
     if (!checkRateLimit(req, "offerings", 8, 60000)) {
-      return sendJson(res, 429, { error: "Too many offerings right now — try again in a minute." });
+      return sendJson(res, 429, { error: "Too many notes right now. Try again in a minute." });
     }
     try {
       const body = await readRequestJson(req);
-      const message = String(body.message || "").trim().slice(0, 160);
-      if (!message) {
-        return sendJson(res, 400, { error: "Offering message is required." });
-      }
-      worldState.offerings.unshift({
-        id: crypto.randomUUID(),
-        message,
-        createdAt: new Date().toISOString(),
-        read: false,
-      });
-      if (worldState.offerings.length > 30) worldState.offerings.length = 30;
+      const message = String(body.message || "").trim().slice(0, 240);
+      const name = String(body.name || "").trim().replace(/\s+/g, " ").slice(0, 24) || "a visitor";
+      if (!message) return sendJson(res, 400, { error: "Write something first." });
+      worldState.offerings.unshift({ id: crypto.randomUUID(), name, message, createdAt: new Date().toISOString(), read: false });
+      if (worldState.offerings.length > 40) worldState.offerings.length = 40;
+      const key = name.toLowerCase();
+      const v = (worldState.visitors[key] ||= { name, notes: 0, liked: 0, influence: 0, firstAt: new Date().toISOString() });
+      v.notes += 1;
+      v.lastAt = new Date().toISOString();
       saveWorldState(worldState);
       broadcastState();
       triggerVisitorTick({ forceLocation: "shrine" });
@@ -254,22 +261,53 @@ async function handleRequest(req, res) {
   }
 
   if (req.method === "POST" && pathname === "/api/interact/wave") {
-    if (!checkRateLimit(req, "wave", 20, 60000)) {
-      return sendJson(res, 429, { error: "Slow down a moment!" });
-    }
-    worldState.agent.drives.social = Math.min(100, worldState.agent.drives.social + 10);
-    worldState.agent.thought = `Hey visitor! ${worldState.agent.petName} and I are glad you stopped by!`;
-    worldState.diary.unshift({
-      id: crypto.randomUUID(),
-      timestamp: new Date().toISOString(),
-      location: worldState.agent.location,
-      state: worldState.agent.state,
-      text: "A visitor waved at me in town — gave a cheerful hop back!",
-    });
-    if (worldState.diary.length > 50) worldState.diary.length = 50;
+    if (!checkRateLimit(req, "wave", 20, 60000)) return sendJson(res, 429, { error: "Slow down a moment!" });
+    const a = worldState.agent;
+    a.needs.joy = Math.min(100, a.needs.joy + 2);
+    if (!a.asleep) a.thought = "Someone waved! Waved back with a wing.";
     saveWorldState(worldState);
     broadcastState();
     return sendJson(res, 200, { state: worldState });
+  }
+
+  if (req.method === "POST" && pathname === "/api/diary/like") {
+    if (!checkRateLimit(req, "like", 30, 60000)) return sendJson(res, 429, { error: "Easy there!" });
+    try {
+      const body = await readRequestJson(req);
+      const entry = worldState.diary.find((d) => d.id === body.id);
+      if (!entry) return sendJson(res, 404, { error: "Entry not found." });
+      entry.likes = (entry.likes || 0) + 1;
+      worldState.agent.needs.joy = Math.min(100, worldState.agent.needs.joy + 1);
+      saveWorldState(worldState);
+      broadcastState();
+      return sendJson(res, 200, { likes: entry.likes });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  if (req.method === "POST" && pathname === "/api/wants/grant") {
+    const denied = adminDenied(req);
+    if (denied) return sendJson(res, 403, { error: denied });
+    try {
+      const body = await readRequestJson(req);
+      const want = worldState.wants.find((w) => w.id === body.id);
+      if (!want) return sendJson(res, 404, { error: "Want not found." });
+      const told = String(body.message || `${want.thing} is in the town now.`).trim().slice(0, 300);
+      want.status = "done";
+      want.told = told;
+      want.toldAt = new Date().toISOString();
+      const a = worldState.agent;
+      a.needs.joy = Math.min(100, a.needs.joy + 15);
+      a.thought = `They added ${want.thing}! I have to go see.`;
+      worldState.memories.unshift({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), kind: "observation", importance: 8, tags: ["want", "granted"], text: `My wish came true: ${want.thing}. I was told: ${told}` });
+      worldState.diary.unshift({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), title: "A wish came true", kind: "want", location: "Around town", state: a.state, text: `I asked for ${want.thing}. I was told: "${told}"`, likes: 0 });
+      saveWorldState(worldState);
+      broadcastState();
+      return sendJson(res, 200, { want });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
   }
 
   if (req.method === "POST" && pathname === "/api/interact/think") {
@@ -282,36 +320,14 @@ async function handleRequest(req, res) {
 
   if (req.method === "POST" && pathname === "/api/creations") {
     if (!checkRateLimit(req, "creations", 6, 60000)) {
-      return sendJson(res, 429, { error: "Too many build requests — wait a minute." });
+      return sendJson(res, 429, { error: "Too many build requests. Wait a minute." });
     }
     try {
       const body = await readRequestJson(req);
       const topic = String(body.topic || "Town Starlight Toy").trim().slice(0, 80);
-      const created = buildAndSaveCreation({
-        title: topic,
-        promptInspiration: `Requested in studio: ${topic}`,
-        kind: "On-Demand Workshop Build",
-      });
+      const created = buildAndSaveCreation({ title: topic, promptInspiration: `Asked for in the studio: ${topic}`, kind: "Visitor sketch (template)" });
       worldState.creations.unshift(created);
-      if (worldState.creations.length > 20) worldState.creations.length = 20;
-      worldState.agent.location = "workshop";
-      worldState.agent.state = "Building Website";
-      worldState.agent.thought = `Published "${created.title}" to Creations!`;
-      worldState.diary.unshift({
-        id: crypto.randomUUID(),
-        timestamp: new Date().toISOString(),
-        location: "Code & Web Workshop",
-        state: "Building Website",
-        text: `Built and published "${created.title}" as an interactive mini-site.`,
-      });
-      worldState.memories.unshift({
-        id: crypto.randomUUID(),
-        timestamp: new Date().toISOString(),
-        kind: "creation",
-        importance: 7,
-        tags: ["creation", "workshop"],
-        text: `Published mini-site "${created.title}" (${created.url}).`,
-      });
+      if (worldState.creations.length > 24) worldState.creations.length = 24;
       saveWorldState(worldState);
       broadcastState();
       return sendJson(res, 200, { creation: created, state: worldState });
@@ -321,35 +337,18 @@ async function handleRequest(req, res) {
   }
 
   if (req.method === "POST" && pathname === "/api/shop/buy") {
-    if (!checkRateLimit(req, "shop", 15, 60000)) {
-      return sendJson(res, 429, { error: "Please wait a moment." });
-    }
+    if (!checkRateLimit(req, "shop", 15, 60000)) return sendJson(res, 429, { error: "Please wait a moment." });
     try {
       const body = await readRequestJson(req);
       const item = worldState.shopItems.find((i) => i.id === body.itemId);
-      if (!item) {
-        return sendJson(res, 404, { error: "Shop item not found." });
-      }
+      if (!item) return sendJson(res, 404, { error: "Shop item not found." });
       item.sales = (item.sales || 0) + 1;
-      worldState.agent.starCoins += item.price;
-      worldState.agent.location = "shop";
-      worldState.agent.state = "Updating Shop";
-      worldState.agent.thought = `Yay! Someone picked up "${item.name}" (+${item.price} Star Coins)!`;
-      worldState.diary.unshift({
-        id: crypto.randomUUID(),
-        timestamp: new Date().toISOString(),
-        location: "Creator Shop Stall",
-        state: "Updating Shop",
-        text: `Sold "${item.name}" for ${item.price} Star Coins! Total saved: ${worldState.agent.starCoins} Star Coins.`,
-      });
-      worldState.memories.unshift({
-        id: crypto.randomUUID(),
-        timestamp: new Date().toISOString(),
-        kind: "observation",
-        importance: 7,
-        tags: ["shop", "sale", "coins"],
-        text: `Visitor bought "${item.name}" (+${item.price} Star Coins toward the midnight train ticket).`,
-      });
+      const a = worldState.agent;
+      a.starCoins += item.price;
+      a.needs.joy = Math.min(100, a.needs.joy + 6);
+      worldState.diary.unshift({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), title: "Sold something", kind: "shop", location: "Creator Shop Stall", state: a.state, text: `Someone bought "${item.name}" (+${item.price} coins). Purse: ${a.starCoins}.`, likes: 0 });
+      if (worldState.diary.length > 80) worldState.diary.length = 80;
+      worldState.memories.unshift({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), kind: "observation", importance: 6, tags: ["shop", "sale", "coins"], text: `A visitor bought "${item.name}" (+${item.price} coins).` });
       saveWorldState(worldState);
       broadcastState();
       return sendJson(res, 200, { state: worldState });
@@ -359,15 +358,8 @@ async function handleRequest(req, res) {
   }
 
   if (req.method === "POST" && pathname === "/api/config") {
-    if (isPublicMode && !(brainConfig.adminToken && brainConfig.adminToken.trim())) {
-      return sendJson(res, 403, { error: "Config is locked: set the ADMIN_TOKEN env var on the server." });
-    }
-    if (brainConfig.adminToken && brainConfig.adminToken.trim().length > 0) {
-      const provided = String(req.headers["x-admin-token"] || "");
-      if (provided !== brainConfig.adminToken) {
-        return sendJson(res, 403, { error: "Invalid or missing admin token." });
-      }
-    }
+    const denied = adminDenied(req);
+    if (denied) return sendJson(res, 403, { error: denied });
     try {
       const body = await readRequestJson(req);
       const allowedProviders = new Set(["builtin", "ollama", "gemini", "openai"]);

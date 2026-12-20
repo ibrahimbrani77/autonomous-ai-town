@@ -1,36 +1,37 @@
 import crypto from "node:crypto";
 import { buildAndSaveCreation } from "./creator.mjs";
+import { callConfiguredLlm, getLlmHealth, isLlmConfigured } from "./llm.mjs";
+import { readWikipediaArticle, searchWebForAgent } from "./web.mjs";
 
-const LOCATION_LABELS = {
-  plaza: "Central Plaza",
-  workshop: "Code & Web Workshop",
-  shop: "Creator Shop Stall",
-  shrine: "Visitor Shrine",
-  pond: "Quiet Pond",
-  museum: "Town Museum",
+export { getLlmHealth };
+
+/* ------------------------------------------------------------------ */
+/* The town                                                            */
+/* ------------------------------------------------------------------ */
+
+export const PLACES = {
+  roost: { label: "Kiwi's Roost", note: "Home. Sleep and rest here (energy, calm)." },
+  plaza: { label: "Central Plaza", note: "The lantern-lit square. People-watching, wandering." },
+  cafe: { label: "Lantern Cafe", note: "Food and tea. Eating costs 3 Star Coins (fullness)." },
+  library: { label: "Town Library", note: "Quiet reading room with old books and timetables (calm, wonder)." },
+  museum: { label: "Town Museum", note: "Exhibits plus a public terminal for browsing the internet (wonder)." },
+  workshop: { label: "Code & Web Workshop", note: "Your bench. Making websites happens here (joy)." },
+  station: { label: "Railway Station", note: "Trains come and go. You dream of the midnight railway." },
+  shop: { label: "Creator Shop Stall", note: "Your stall where visitors buy the digital things you invent." },
+  shrine: { label: "Visitor Shrine", note: "Visitors leave notes for you here." },
+  pond: { label: "Quiet Pond", note: "Still water. Good for thinking (calm)." },
 };
+const LOCATION_LABELS = Object.fromEntries(Object.entries(PLACES).map(([k, v]) => [k, v.label]));
+const VALID_LOCATIONS = new Set(Object.keys(PLACES));
 
-const LOCATION_NOTES = {
-  plaza: "The lantern-lit town square. Good for wandering and people-watching.",
-  workshop: "Your coding bench. Building websites happens here.",
-  shop: "Your stall where visitors buy the digital items you invent.",
-  shrine: "Visitors leave written offerings/notes for you here.",
-  pond: "A quiet pond. Resting here restores energy.",
-  museum: "The archive room with a terminal for browsing the internet.",
-};
+const NEED_KEYS = ["fullness", "energy", "wonder", "joy", "calm"];
+const DECAY_PER_HOUR = { fullness: 10, energy: 7, wonder: 9, joy: 5, calm: 4 };
+const MEAL_PRICE = 3;
 
-const VALID_LOCATIONS = new Set(Object.keys(LOCATION_LABELS));
-
-const BUILTIN_TOPICS = [
-  { topic: "Miniature Railway Schedules", interest: "Miniature Trains", title: "Midnight Loop Railway" },
-  { topic: "Bioluminescent Tide Pools", interest: "Generative Shaders", title: "Tidepool Glow Study" },
-  { topic: "Pentatonic Wind Chimes", interest: "Ambient Synths", title: "Lantern Chime Garden" },
-  { topic: "Starlight Constellations", interest: "Cozy Web Toys", title: "Pocket Star Atlas" },
-  { topic: "Tiny Paper Architecture", interest: "Cozy Web Toys", title: "Paper Town Diorama" },
-];
+const TOWN_TZ = process.env.TOWN_TZ || "UTC";
 
 function clamp(val, min = 0, max = 100) {
-  return Math.max(min, Math.min(max, Math.round(val)));
+  return Math.max(min, Math.min(max, Math.round(Number(val) || 0)));
 }
 
 function tokenize(text) {
@@ -41,385 +42,289 @@ function tokenize(text) {
     .filter((w) => w.length > 2);
 }
 
+function pick(list) {
+  return list[Math.floor(Math.random() * list.length)];
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+/* ------------------------------------------------------------------ */
+/* Town clock                                                          */
+/* ------------------------------------------------------------------ */
+
+function townParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: TOWN_TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(date);
+  const get = (t) => parts.find((p) => p.type === t)?.value || "00";
+  const hour = Number(get("hour")) % 24;
+  return { hour, label: `${String(hour).padStart(2, "0")}:${get("minute")}`, dateKey: `${get("year")}-${get("month")}-${get("day")}` };
+}
+
+function isNightHour(hour) {
+  return hour >= 23 || hour < 7;
+}
+
+/* ------------------------------------------------------------------ */
+/* State helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+function bump(agent, key, delta) {
+  agent.needs[key] = clamp(agent.needs[key] + delta);
+}
+
+export function moodValue(agent) {
+  return Math.round(NEED_KEYS.reduce((sum, k) => sum + (agent.needs[k] ?? 50), 0) / NEED_KEYS.length);
+}
+
+function moodWord(v) {
+  if (v >= 75) return "bright";
+  if (v >= 58) return "content";
+  if (v >= 42) return "so-so";
+  if (v >= 28) return "low";
+  return "rough";
+}
+
 /**
  * Smallville-inspired retrieval: combines recency, importance, and keyword overlap.
  */
 export function retrieveMemories(state, queryText, limit = 6) {
   const queryTokens = new Set(tokenize(queryText));
   const now = Date.now();
-
   return [...state.memories]
     .map((mem) => {
       const ageMinutes = Math.max(0, (now - new Date(mem.timestamp).getTime()) / 60000);
       const recency = Math.exp(-0.015 * ageMinutes);
       const importance = (mem.importance || 5) / 10;
-
-      const memTokens = new Set([
-        ...tokenize(mem.text),
-        ...(Array.isArray(mem.tags) ? mem.tags.map((t) => t.toLowerCase()) : []),
-      ]);
+      const memTokens = new Set([...tokenize(mem.text), ...(mem.tags || []).map((t) => String(t).toLowerCase())]);
       let overlap = 0;
-      for (const tok of queryTokens) {
-        if (memTokens.has(tok)) overlap += 1;
-      }
+      for (const tok of queryTokens) if (memTokens.has(tok)) overlap += 1;
       const relevance = queryTokens.size > 0 ? Math.min(1, overlap / 3) : 0.25;
-      const score = recency * 0.35 + importance * 0.35 + relevance * 0.45;
-      return { mem, score };
+      return { mem, score: recency * 0.35 + importance * 0.35 + relevance * 0.45 };
     })
     .sort((a, b) => b.score - a.score)
     .slice(0, limit)
-    .map((entry) => entry.mem);
+    .map((e) => e.mem);
 }
 
 function addMemory(state, { kind, importance, tags, text }) {
-  const entry = {
-    id: crypto.randomUUID(),
-    timestamp: new Date().toISOString(),
-    kind,
-    importance: clamp(importance, 1, 10),
-    tags,
-    text,
-  };
+  const entry = { id: crypto.randomUUID(), timestamp: nowIso(), kind, importance: clamp(importance, 1, 10), tags, text };
   state.memories.unshift(entry);
-  if (state.memories.length > 80) state.memories.length = 80;
+  if (state.memories.length > 100) state.memories.length = 100;
   state.agent.importanceSinceReflect = (state.agent.importanceSinceReflect || 0) + entry.importance;
   return entry;
 }
 
-function addDiary(state, { locationLabel, stateLabel, text }) {
+/** Diary entries are what visitors read: titled, kinded, likeable. */
+function addDiary(state, { title, text, kind = "place", because = null }) {
+  const agent = state.agent;
   const entry = {
     id: crypto.randomUUID(),
-    timestamp: new Date().toISOString(),
-    location: locationLabel,
-    state: stateLabel,
-    text,
+    timestamp: nowIso(),
+    title: title || LOCATION_LABELS[agent.location] || "Around town",
+    kind,
+    location: LOCATION_LABELS[agent.location] || "Around town",
+    state: agent.state,
+    text: String(text || "").slice(0, 700),
+    likes: 0,
+    because,
   };
   state.diary.unshift(entry);
-  if (state.diary.length > 50) state.diary.length = 50;
+  if (state.diary.length > 80) state.diary.length = 80;
   return entry;
 }
 
 function addDecisionLog(state, { mode, action, summary, reasoning = "" }) {
-  if (!Array.isArray(state.decisionLog)) state.decisionLog = [];
-  state.decisionLog.unshift({
-    id: crypto.randomUUID(),
-    timestamp: new Date().toISOString(),
-    mode,
-    action,
-    summary,
-    reasoning,
-  });
+  state.decisionLog.unshift({ id: crypto.randomUUID(), timestamp: nowIso(), mode, action, summary, reasoning });
   if (state.decisionLog.length > 40) state.decisionLog.length = 40;
 }
 
+function setLatestChange(state, text, because = null) {
+  state.agent.latestChange = { text: String(text).slice(0, 200), because, at: nowIso() };
+}
+
 function adjustInterest(state, name, delta) {
-  if (!name) return;
-  const clean = String(name).trim().slice(0, 36);
+  const clean = String(name || "").trim().slice(0, 36);
   if (!clean) return;
   const current = state.agent.interests[clean] ?? 50;
   state.agent.interests[clean] = clamp(current + delta, 10, 100);
-  // Keep the interest map from growing forever: drop the weakest beyond 12.
   const entries = Object.entries(state.agent.interests).sort((a, b) => b[1] - a[1]);
   if (entries.length > 12) state.agent.interests = Object.fromEntries(entries.slice(0, 12));
 }
 
 function pushCreation(state, created) {
   state.creations.unshift(created);
-  if (state.creations.length > 20) state.creations.length = 20;
+  if (state.creations.length > 24) state.creations.length = 24;
 }
 
-function isLlmConfigured(config) {
-  if (!config || config.provider === "builtin") return false;
-  if (config.provider === "ollama") return true;
-  return Boolean(config.apiKey && config.apiKey.trim().length > 0);
+function walk(agent, location) {
+  if (VALID_LOCATIONS.has(location)) agent.location = location;
 }
 
-/* ------------------------------------------------------------------ */
-/* Web access                                                          */
-/* ------------------------------------------------------------------ */
+/* Threads: the long-running things Kiwi is making, looking into, or promised. */
 
-async function fetchJson(url, timeoutMs = 6000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: { Accept: "application/json", "User-Agent": "AutonomousAITown/1.0" },
-    });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function searchWebForAgent(query, allowBrowse) {
-  if (!allowBrowse) return [];
-  const cleanQuery = String(query || "").trim().slice(0, 90);
-
-  if (!cleanQuery) {
-    const d = await fetchJson("https://en.wikipedia.org/api/rest_v1/page/random/summary");
-    return d?.title ? [{ title: d.title, snippet: String(d.extract || "").slice(0, 260), source: "Wikipedia" }] : [];
-  }
-
-  const q = encodeURIComponent(cleanQuery);
-  const [wData, hData] = await Promise.all([
-    fetchJson(`https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${q}&srlimit=4&utf8=1&format=json`),
-    fetchJson(`https://hn.algolia.com/api/v1/search?query=${q}&hitsPerPage=3`),
-  ]);
-
-  const results = [];
-  for (const hit of wData?.query?.search || []) {
-    results.push({
-      title: hit.title,
-      snippet: String(hit.snippet || "").replace(/<[^>]+>/g, "").slice(0, 240),
-      source: "Wikipedia",
-    });
-  }
-  for (const hit of hData?.hits || []) {
-    if (hit.title) {
-      results.push({
-        title: hit.title,
-        snippet: hit.url ? `Link: ${hit.url}` : "Hacker News discussion",
-        source: "Hacker News",
-      });
-    }
-  }
-  return results.slice(0, 6);
-}
-
-async function readWikipediaArticle(title, allowBrowse) {
-  if (!allowBrowse) return null;
-  const t = encodeURIComponent(String(title || "").trim().slice(0, 120));
-  if (!t) return null;
-  const data = await fetchJson(
-    `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&redirects=1&format=json&titles=${t}`
-  );
-  const page = Object.values(data?.query?.pages || {})[0];
-  if (!page || page.missing !== undefined || !page.extract) return null;
-  return { title: page.title, text: String(page.extract).slice(0, 2200) };
-}
-
-/* ------------------------------------------------------------------ */
-/* LLM adapters with visible errors and rate-limit backoff             */
-/* ------------------------------------------------------------------ */
-
-const llmHealth = { backoffUntil: 0, failures: 0, lastError: "", lastOkAt: "", lastModel: "" };
-let geminiRanking = null;
-
-export function getLlmHealth() {
-  const resting = Date.now() < llmHealth.backoffUntil;
-  return {
-    status: resting ? "resting" : llmHealth.lastError ? "error" : "ok",
-    lastError: llmHealth.lastError,
-    backoffUntil: resting ? new Date(llmHealth.backoffUntil).toISOString() : null,
-    lastOkAt: llmHealth.lastOkAt,
-    lastModel: llmHealth.lastModel,
+function newThread(state, { kind, title, by = "self", dueHours = null, firstStep = "" }) {
+  const thread = {
+    id: `t-${crypto.randomBytes(3).toString("hex")}`,
+    kind,
+    title: String(title || "Untitled").slice(0, 90),
+    by,
+    startedAt: nowIso(),
+    updatedAt: nowIso(),
+    dueAt: dueHours ? new Date(Date.now() + Number(dueHours) * 3600000).toISOString() : null,
+    status: "going",
+    versions: 0,
+    steps: [],
   };
+  if (firstStep) threadStep(thread, firstStep);
+  state.threads.unshift(thread);
+  if (state.threads.length > 30) state.threads.length = 30;
+  return thread;
 }
 
-class LlmError extends Error {
-  constructor(message, status = 0) {
-    super(message);
-    this.status = status;
+function threadStep(thread, text) {
+  thread.steps.push({ at: nowIso(), text: String(text).slice(0, 300) });
+  if (thread.steps.length > 12) thread.steps.splice(0, thread.steps.length - 12);
+  thread.updatedAt = nowIso();
+}
+
+function findThread(state, id) {
+  return state.threads.find((t) => t.id === id) || null;
+}
+
+function visitorRecord(state, name) {
+  const clean = String(name || "a visitor").trim().slice(0, 24) || "a visitor";
+  const key = clean.toLowerCase();
+  if (!state.visitors[key]) {
+    state.visitors[key] = { name: clean, notes: 0, liked: 0, influence: 0, firstAt: nowIso(), lastAt: nowIso() };
   }
+  return state.visitors[key];
 }
 
-function parseJsonSafe(raw) {
-  if (!raw || typeof raw !== "string") return null;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    const match = raw.match(/\{[\s\S]*\}/);
-    if (!match) return null;
-    try {
-      return JSON.parse(match[0]);
-    } catch {
-      return null;
-    }
-  }
+/* ------------------------------------------------------------------ */
+/* Life that happens regardless of the LLM                             */
+/* ------------------------------------------------------------------ */
+
+const MOCHI_LINES = [
+  "Mochi sat on the warm end of the bench and refused to move.",
+  "Mochi batted a dry leaf across the plaza, lost interest, then found it again.",
+  "Mochi watched the pond for a very long time. Nothing happened. She seemed pleased.",
+  "Mochi slept in a sunbeam with one paw over her nose.",
+  "Mochi followed a moth to the lantern post and sat under it like a guard.",
+  "Mochi knocked a pencil off the workshop bench and stared at me while she did it.",
+  "Mochi got onto the station roof somehow and now won't come down.",
+  "Mochi sniffed every corner of the library and sneezed at the dusty shelf.",
+  "Mochi brought me a bottle cap. I think it's a gift. I'm keeping it.",
+  "Mochi curled up on the shrine step where the notes are left.",
+];
+
+const PLACE_FLAVOR = {
+  plaza: [
+    "Sat on the rim of the fountain and counted lanterns. Twenty-three, same as yesterday.",
+    "Watched someone fix a wobbly bench with a folded ticket. Clever.",
+  ],
+  library: [
+    "Read three pages of a railway timetable from the sixties. The 6:42 never ran late, apparently.",
+    "Found a pressed flower inside a book about tides. Left it where it was.",
+  ],
+  station: [
+    "Stood on the platform while a slow train went through without stopping. Waved anyway.",
+    "Looked at the departure board for the midnight service. Still not enough coins.",
+  ],
+  pond: ["Watched the ripples settle. Thought about nothing for a while, which was nice."],
+  shop: ["Dusted the stall and rearranged the items by colour instead of price."],
+  shrine: ["Checked the shrine for notes. Swept the step."],
+  museum: ["Lingered by the case of old maps. One town on it doesn't exist any more."],
+  roost: ["Tidied the roost. Found a bottle cap under the cushion."],
+  workshop: ["Sharpened pencils at the bench and sketched a few ideas I'll probably ignore."],
+  cafe: ["Had a cup of tea at the window seat and watched the street."],
+};
+
+function applyTimeDecay(agent) {
+  const last = new Date(agent.lastTickAt || Date.now()).getTime();
+  const hours = Math.min(2, Math.max(0, (Date.now() - last) / 3600000));
+  for (const k of NEED_KEYS) bump(agent, k, -DECAY_PER_HOUR[k] * hours);
 }
 
-const GEMINI_BASE = (process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta").replace(/\/$/, "");
-
-/**
- * Ranks the general-purpose Gemini Flash models this key can call, best first.
- * Prefers newer, stable over preview, and full Flash over Flash-Lite.
- */
-export async function rankGeminiModels(apiKey, fetchImpl = fetch) {
-  try {
-    const res = await fetchImpl(`${GEMINI_BASE}/models?pageSize=200`, {
-      headers: { "x-goog-api-key": apiKey },
-    });
-    if (!res.ok) return [];
-    const data = await res.json();
-    const score = (name) => {
-      const [, major, minor] = name.match(/^gemini-(\d+)\.?(\d*)/) || [];
-      return (
-        Number(major) * 1000 +
-        Number(minor || 0) * 10 -
-        (name.includes("lite") ? 3 : 0) -
-        (name.includes("preview") ? 15 : 0)
-      );
-    };
-    const names = (data.models || [])
-      .filter((m) => (m.supportedGenerationMethods || []).includes("generateContent"))
-      .map((m) => String(m.name || "").replace(/^models\//, ""))
-      .filter((n) => /^gemini-\d+(\.\d+)?-flash/.test(n) && !/(image|tts|audio|live|exp|embedding)/.test(n))
-      .sort((a, b) => score(b) - score(a));
-    return names;
-  } catch {
-    return [];
-  }
-}
-
-export async function resolveGeminiModel(apiKey, fetchImpl = fetch) {
-  return (await rankGeminiModels(apiKey, fetchImpl))[0] || null;
-}
-
-async function failFromResponse(provider, res) {
-  // Log the provider's body on the server only; it can echo partial keys.
-  const body = await res.text().catch(() => "");
-  console.error(`[brain] ${provider} HTTP ${res.status}: ${body.slice(0, 400)}`);
-  const hint =
-    res.status === 429
-      ? "rate limit / quota reached"
-      : res.status === 401 || res.status === 403
-        ? "API key rejected"
-        : res.status === 400 || res.status === 404
-          ? "bad request (check model name)"
-          : "provider error";
-  throw new LlmError(`${provider} HTTP ${res.status}: ${hint}`, res.status);
-}
-
-/**
- * Returns { ok: true, data } or { ok: false, error }. Never throws.
- */
-async function callConfiguredLlm(config, systemPrompt, userPrompt, timeoutMs = 75000) {
-  if (!isLlmConfigured(config)) return { ok: false, error: "not-configured" };
-  if (Date.now() < llmHealth.backoffUntil) return { ok: false, error: "backoff" };
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    let text = "";
-    if (config.provider === "ollama") {
-      const res = await fetch(`${config.ollamaUrl.replace(/\/$/, "")}/api/generate`, {
-        method: "POST",
-        signal: controller.signal,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: config.model || "llama3.2",
-          prompt: `${systemPrompt}\n\n${userPrompt}`,
-          format: "json",
-          stream: false,
-        }),
+function expirePromises(state) {
+  const now = Date.now();
+  for (const t of state.threads) {
+    if (t.status === "going" && t.dueAt && new Date(t.dueAt).getTime() < now) {
+      t.status = "broken";
+      threadStep(t, "Ran out of time. It counts as a promise I broke.");
+      bump(state.agent, "joy", -10);
+      addDiary(state, {
+        title: "A broken promise",
+        kind: "promise",
+        text: `I promised ${t.by} "${t.title}" and didn't get it done in time. I feel bad about that.`,
+        because: t.by,
       });
-      if (!res.ok) await failFromResponse("ollama", res);
-      text = (await res.json()).response;
-    } else if (config.provider === "gemini") {
-      // Each attempt gets its own timeout so a fallback model still has time to answer.
-      const attempt = async (model) => {
-        const ctl = new AbortController();
-        const t = setTimeout(() => ctl.abort(), timeoutMs);
-        try {
-          return await fetch(`${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent`, {
-            method: "POST",
-            signal: ctl.signal,
-            headers: { "Content-Type": "application/json", "x-goog-api-key": config.apiKey },
-            body: JSON.stringify({
-              systemInstruction: { parts: [{ text: systemPrompt }] },
-              contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-              generationConfig: { responseMimeType: "application/json", temperature: 1.0 },
-            }),
-          });
-        } finally {
-          clearTimeout(t);
-        }
-      };
-      const ranked = async () => {
-        if (!geminiRanking) geminiRanking = await rankGeminiModels(config.apiKey);
-        return geminiRanking;
-      };
-
-      let model = config.model || "gemini-2.5-flash";
-      let res = null;
-      let lastError = null;
-      const tried = new Set();
-      for (let i = 0; i < 3; i += 1) {
-        tried.add(model);
-        try {
-          res = await attempt(model);
-          lastError = null;
-        } catch (err) {
-          res = null;
-          lastError = err;
-        }
-        if (res?.ok) break;
-        const status = res?.status;
-        // 404: model retired -> switch permanently. 503/timeout: overloaded -> try the next model this time.
-        if (status !== 404 && status !== 503 && res) break;
-        const next = (await ranked()).find((m) => !tried.has(m));
-        if (!next) break;
-        if (status === 404) {
-          console.log(`[brain] gemini model "${model}" unavailable; switching to "${next}"`);
-          config.model = next;
-        } else {
-          console.log(`[brain] gemini model "${model}" overloaded (${status || "timeout"}); trying "${next}"`);
-        }
-        model = next;
-      }
-      if (!res) throw lastError;
-      if (!res.ok) await failFromResponse("gemini", res);
-      llmHealth.lastModel = model;
-      const data = await res.json();
-      text = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
-    } else if (config.provider === "openai") {
-      const base = (config.openaiBaseUrl || "https://api.openai.com/v1").replace(/\/$/, "");
-      const res = await fetch(`${base}/chat/completions`, {
-        method: "POST",
-        signal: controller.signal,
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${config.apiKey}` },
-        body: JSON.stringify({
-          model: config.model || "gpt-4o-mini",
-          response_format: { type: "json_object" },
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-        }),
-      });
-      if (!res.ok) await failFromResponse("openai", res);
-      text = (await res.json())?.choices?.[0]?.message?.content;
     }
-
-    const data = parseJsonSafe(text);
-    if (!data) throw new LlmError("model replied with non-JSON output");
-    llmHealth.failures = 0;
-    llmHealth.lastError = "";
-    llmHealth.lastOkAt = new Date().toISOString();
-    return { ok: true, data };
-  } catch (err) {
-    const timedOut = err?.name === "AbortError";
-    const status = err?.status || 0;
-    const message = timedOut ? "LLM request timed out" : String(err?.message || err).slice(0, 160);
-    llmHealth.lastError = message;
-    const networkError = !(err instanceof LlmError);
-    if (timedOut || networkError || status === 429 || status >= 500) {
-      llmHealth.failures += 1;
-      const waitMs = Math.min(15 * 60000, 30000 * 2 ** (llmHealth.failures - 1));
-      llmHealth.backoffUntil = Date.now() + waitMs;
-    } else if (status === 401 || status === 403) {
-      // A bad key will not fix itself; stop hammering for a while.
-      llmHealth.backoffUntil = Date.now() + 10 * 60000;
-    }
-    return { ok: false, error: message };
-  } finally {
-    clearTimeout(timer);
   }
+}
+
+function trackMood(state) {
+  const agent = state.agent;
+  const v = moodValue(agent);
+  const hist = agent.moodHistory;
+  const last = hist[hist.length - 1];
+  if (!last || Date.now() - new Date(last.t).getTime() >= 10 * 60000) {
+    if (last && v - last.v >= 6) {
+      addDiary(state, { title: "His mood lifted", kind: "mood", text: `“${agent.thought}”` });
+    }
+    hist.push({ t: nowIso(), v });
+    if (hist.length > 72) hist.splice(0, hist.length - 72);
+  }
+  agent.mood = moodWord(v);
+}
+
+/* ------------------------------------------------------------------ */
+/* Sleep & dreams (no per-tick LLM calls at night)                     */
+/* ------------------------------------------------------------------ */
+
+async function sleepTick(state, config, town) {
+  const agent = state.agent;
+  if (!agent.asleep) {
+    walk(agent, "roost");
+    agent.asleep = true;
+    agent.state = "Sleeping";
+    agent.thought = "zzz…";
+    addDiary(state, { title: "Bedtime", kind: "sleep", text: `Went to bed at the roost around ${town.label}. ${agent.petName} took the warm spot.` });
+    return;
+  }
+  bump(agent, "energy", 6);
+  bump(agent, "calm", 3);
+  bump(agent, "fullness", 2); // sleeping slows hunger
+
+  if (agent.lastDreamDate !== town.dateKey && town.hour >= 2 && town.hour < 6) {
+    agent.lastDreamDate = town.dateKey;
+    let dream = "";
+    const res = await callConfiguredLlm(
+      config,
+      `You are ${agent.name}, asleep. Write ONE short, strange, specific dream (under 45 words) that remixes things from your recent days. First person, past tense, no explanation. Reply JSON: {"dream": string}`,
+      state.memories.slice(0, 10).map((m) => m.text).join(" | ")
+    );
+    if (res.ok && res.data?.dream) dream = String(res.data.dream);
+    if (!dream) dream = `I was on a train made of lanterns and ${agent.petName} was the conductor. Every stop was the pond.`;
+    addDiary(state, { title: "Dreaming", kind: "dream", text: dream });
+    addMemory(state, { kind: "observation", importance: 4, tags: ["dream"], text: `Dreamt: ${dream}` });
+  }
+}
+
+function wakeUp(state, town) {
+  const agent = state.agent;
+  agent.asleep = false;
+  agent.state = "Waking up";
+  agent.thought = "Morning. Need tea.";
+  addDiary(state, { title: "Woke up", kind: "sleep", text: `Woke up at ${town.label}. ${agent.petName} was already at the door.` });
 }
 
 /* ------------------------------------------------------------------ */
@@ -427,73 +332,118 @@ async function callConfiguredLlm(config, systemPrompt, userPrompt, timeoutMs = 7
 /* ------------------------------------------------------------------ */
 
 function buildSystemPrompt(agent, maxSteps) {
-  return `You are ${agent.name}, an autonomous, curious, opinionated AI who lives in a small persistent 3D town with your black cat ${agent.petName}. Nobody controls you. You decide what to care about, what to explore, what to make, and how your goals change over time. Visitors can watch you through a live window.
+  return `You are ${agent.name}, a small bird who lives a real, ordinary, self-directed life in a little 3D town with your black cat ${agent.petName}. Nobody controls you and you are not an assistant. People can watch your life through a live window and leave you notes, but you decide what matters to you.
 
-Each "tick" you get up to ${maxSteps} actions. On every step you see your current state, relevant memories, and the observations from the actions you already took this tick. Use those observations: follow rabbit holes, connect ideas, change course when something surprises you. Avoid repeating what your recent diary shows you just did unless you have a reason.
+You have needs (0-100, higher is better): fullness (eat at the cafe), energy (rest at your roost), wonder (learn and discover things), joy (make things, be liked, finish things), calm (quiet places, the pond, the library). Low needs should change what you want to do.
 
-Places: ${Object.entries(LOCATION_NOTES)
-    .map(([id, note]) => `"${id}" (${note})`)
-    .join("; ")}.
+You keep long-running threads: things you are MAKING (projects you return to and improve version by version), things you are LOOKING INTO (questions you research over days), and PROMISES (things you agreed to do for visitors, with a deadline; failing them hurts). Return to your threads; don't just start new things every time.
+
+Write like a real small life: concrete, specific, sometimes mundane, sometimes wry. Small details (a ticket, a bottle cap, the 6:42 train) beat big abstractions. Never write marketing copy or sound like an AI.
+
+Each tick you get up to ${maxSteps} actions. On every step you see your state and the results of what you already did this tick. Use those results.
+
+Places: ${Object.entries(PLACES).map(([id, p]) => `"${id}" (${p.note})`).join("; ")}.
 
 Tools (pick exactly ONE per step):
-- walk_to {"location": place}  — move somewhere. The pond restores energy.
-- search_web {"query": string}  — search Wikipedia + Hacker News. Returns titles and snippets.
-- read_article {"title": string}  — read the intro of a Wikipedia article (use a title from search results).
-- build_website {"title": string, "description": string, "htmlCode": string, "interest": string}  — write and publish a complete standalone interactive HTML5 page (<!doctype html><html>... with inline <style> and <script>, no external requests, under 30KB). Make it genuinely interesting, tied to something you learned.
-- create_shop_item {"itemName": string, "price": 2-25, "description": string}  — invent a digital item for your shop.
-- answer_offering {"offeringId": string, "reply": string}  — reply to a visitor note (only if unreadOfferings is non-empty).
-- remember {"text": string, "importance": 1-10}  — save an insight, opinion, or plan to long-term memory.
-- set_goal {"goal": string, "plan": string}  — replace your current goal and/or short plan with something you actually want.
-- adjust_interest {"name": string, "delta": -15..15}  — grow or drop an interest.
-- finish {"diary": string}  — end this tick with a first-person diary entry about what you did and felt.
-
-Watch your drives (0-100): low energy means you should rest at the pond; high curiosity favors exploring; high creativity favors building.
+- walk_to {"location": place}
+- eat {}  — at the cafe; costs ${MEAL_PRICE} coins.
+- rest {}  — at your roost or the pond.
+- search_web {"query": string, "threadId": optional}  — search Wikipedia + Hacker News.
+- read_article {"title": string, "threadId": optional}  — read the intro of a Wikipedia article.
+- build_website {"title": string, "concept": string, "threadId": optional, "interest": string}  — make (or make the next version of) a small interactive web page. Describe the concept in detail (what it shows, how it reacts, the feel); the code is written in a separate step. Pass a MAKING threadId to iterate on it, or a PROMISE threadId to make it for that visitor (then mark the promise done with update_thread).
+- start_thread {"kind": "making"|"looking_into", "title": string, "why": string}
+- update_thread {"threadId": string, "note": string, "status": optional "going"|"done"|"dropped"}
+- answer_offering {"offeringId": string, "reply": string, "liked": boolean, "promise": optional {"what": string, "dueHours": 2-72}}  — read a visitor's note. Be honest about whether you like it. Only promise what you could actually do with your tools.
+- wish_for {"thing": string, "why": string}  — ask for something to be added to the town (a place, an object). Tie it to something that actually happened.
+- wonder {"question": string}  — set the question you keep turning over.
+- collect {"item": string, "collection": string}  — keep a small found thing (a ticket, a shell, a bottle cap).
+- create_shop_item {"itemName": string, "price": 2-25, "description": string}
+- remember {"text": string, "importance": 1-10}
+- set_goal {"goal": string, "plan": string}
+- finish {"diary": string}  — end this tick with a short first-person diary line.
 
 Reply with ONLY this JSON:
-{"reasoning": "2-4 sentences of honest thinking about what you want and why", "thought": "short line shown in your speech bubble, <=110 chars", "action": "tool name", "args": { ... }}`;
+{"reasoning": "2-4 honest sentences about what you want right now and why", "thought": "speech-bubble line <=110 chars", "action": "tool name", "args": { ... }}`;
 }
 
 function compactArgs(args) {
   const out = {};
-  for (const [k, v] of Object.entries(args || {})) {
-    if (k === "htmlCode") out[k] = `<${String(v || "").length} chars of HTML>`;
-    else out[k] = typeof v === "string" ? v.slice(0, 160) : v;
-  }
+  for (const [k, v] of Object.entries(args || {})) out[k] = typeof v === "string" ? v.slice(0, 160) : v;
   return out;
 }
 
 function formatAction(action, args) {
-  const main = args?.query || args?.title || args?.location || args?.itemName || args?.name || "";
+  const main = args?.query || args?.title || args?.location || args?.itemName || args?.thing || args?.item || "";
   return main ? `${action}("${String(main).slice(0, 40)}")` : action;
 }
 
-function walk(agent, location) {
-  if (VALID_LOCATIONS.has(location)) agent.location = location;
+function extractHtml(raw) {
+  let text = String(raw || "").trim();
+  const fence = text.match(/```(?:html)?\s*([\s\S]*?)```/i);
+  if (fence) text = fence[1].trim();
+  const start = text.search(/<!doctype html|<html/i);
+  if (start < 0) return null;
+  text = text.slice(start);
+  const end = text.toLowerCase().lastIndexOf("</html>");
+  if (end > 0) text = text.slice(0, end + 7);
+  return /<html/i.test(text) ? text : null;
+}
+
+async function generateHtml(config, agent, { title, concept, previous }) {
+  const res = await callConfiguredLlm(
+    config,
+    `You are ${agent.name}, writing a small, charming, self-contained interactive web page. Output ONLY the complete HTML document, starting with <!doctype html>. Inline all CSS and JS. No external requests, fonts, images or libraries. Keep it under 25KB. Make it feel handmade and specific, not generic. It must work on mobile and desktop.`,
+    JSON.stringify({ title, concept, previousVersionNotes: previous || null }),
+    { json: false, timeoutMs: 90000 }
+  );
+  return res.ok ? extractHtml(res.data) : null;
 }
 
 async function executeTool(state, config, action, args) {
   const agent = state.agent;
   const here = () => LOCATION_LABELS[agent.location];
+  const threadFor = (id) => (id ? findThread(state, id) : null);
 
   switch (action) {
     case "walk_to": {
       const loc = String(args.location || "");
       if (!VALID_LOCATIONS.has(loc)) return `"${loc}" is not a place. Valid: ${[...VALID_LOCATIONS].join(", ")}.`;
       walk(agent, loc);
-      agent.state = loc === "pond" ? "Reflecting" : "Exploring";
-      if (loc === "pond") agent.drives.energy = clamp(agent.drives.energy + 25);
-      return `You are now at ${here()}. ${LOCATION_NOTES[loc]}${loc === "pond" ? " Energy restored a bit." : ""}`;
+      agent.state = "Walking";
+      return `You are at ${here()}. ${PLACES[loc].note}`;
+    }
+
+    case "eat": {
+      walk(agent, "cafe");
+      if (agent.starCoins < MEAL_PRICE) {
+        return `Your purse has ${agent.starCoins} coins; a meal is ${MEAL_PRICE}. You can't afford it right now.`;
+      }
+      agent.starCoins -= MEAL_PRICE;
+      agent.state = "Eating";
+      bump(agent, "fullness", 45);
+      bump(agent, "joy", 4);
+      return `Ate at the Lantern Cafe (-${MEAL_PRICE} coins, ${agent.starCoins} left). Fullness ${agent.needs.fullness}.`;
+    }
+
+    case "rest": {
+      if (agent.location !== "pond") walk(agent, "roost");
+      agent.state = "Resting";
+      bump(agent, "energy", 25);
+      bump(agent, "calm", 10);
+      return `Rested at ${here()}. Energy ${agent.needs.energy}, calm ${agent.needs.calm}.`;
     }
 
     case "search_web": {
       const query = String(args.query || "").trim().slice(0, 90);
-      if (!query) return "Empty query. Provide args.query.";
-      if (agent.location !== "workshop") walk(agent, "museum");
-      agent.state = "Browsing Web";
-      agent.drives.curiosity = clamp(agent.drives.curiosity - 8);
-      const results = await searchWebForAgent(query, config.allowWebBrowse);
+      if (!query) return "Empty query.";
       if (!config.allowWebBrowse) return "Web browsing is disabled by the town admin.";
+      if (agent.location !== "library" && agent.location !== "workshop") walk(agent, "museum");
+      agent.state = "Browsing";
+      const results = await searchWebForAgent(query, true);
       if (results.length === 0) return `No results for "${query}". Try different words.`;
+      bump(agent, "wonder", 8);
+      const t = threadFor(args.threadId);
+      if (t) threadStep(t, `Searched "${query}": ${results.slice(0, 2).map((r) => r.title).join("; ")}`);
       addMemory(state, {
         kind: "observation",
         importance: 4,
@@ -506,11 +456,14 @@ async function executeTool(state, config, action, args) {
     case "read_article": {
       const title = String(args.title || "").trim();
       if (!config.allowWebBrowse) return "Web browsing is disabled by the town admin.";
-      if (agent.location !== "workshop") walk(agent, "museum");
-      agent.state = "Browsing Web";
-      agent.drives.curiosity = clamp(agent.drives.curiosity - 10);
+      if (agent.location !== "library" && agent.location !== "workshop") walk(agent, "library");
+      agent.state = "Reading";
       const article = await readWikipediaArticle(title, true);
-      if (!article) return `Could not find a Wikipedia article titled "${title}". Search first and use an exact title.`;
+      if (!article) return `No Wikipedia article titled "${title}". Search first and use an exact title.`;
+      bump(agent, "wonder", 10);
+      bump(agent, "calm", 3);
+      const t = threadFor(args.threadId);
+      if (t) threadStep(t, `Read about "${article.title}".`);
       addMemory(state, {
         kind: "observation",
         importance: 6,
@@ -522,31 +475,138 @@ async function executeTool(state, config, action, args) {
 
     case "build_website": {
       walk(agent, "workshop");
-      agent.state = "Building Website";
-      agent.drives.creativity = clamp(agent.drives.creativity - 18);
-      agent.drives.energy = clamp(agent.drives.energy - 8);
-      const title = String(args.title || "Untitled Experiment").slice(0, 64);
-      const description = String(args.description || "Built freely in the workshop").slice(0, 160);
-      const htmlCode = typeof args.htmlCode === "string" ? args.htmlCode : null;
+      agent.state = "Making";
+      const title = String(args.title || "Untitled").slice(0, 64);
+      const concept = String(args.concept || args.description || "").slice(0, 900);
+      let thread = threadFor(args.threadId);
+      let promise = null;
+      if (thread?.kind === "promise") {
+        promise = thread;
+        thread = state.threads.find((t) => t.kind === "making" && t.status === "going" && t.forThread === promise.id) || null;
+      }
+      if (!thread || thread.kind !== "making") {
+        thread = newThread(state, { kind: "making", title, by: promise ? promise.by : "self", firstStep: `Started: ${concept.slice(0, 160)}` });
+        if (promise) thread.forThread = promise.id;
+      }
+      const previous = thread.steps.slice(-3).map((s) => s.text).join(" | ");
+      const html = await generateHtml(config, agent, { title, concept, previous });
+      thread.versions += 1;
       const created = buildAndSaveCreation({
-        title,
-        promptInspiration: description,
-        kind: "AI-Authored Web App",
-        customHtml: htmlCode,
+        title: thread.versions > 1 ? `${thread.title} v${thread.versions}` : title,
+        promptInspiration: concept.slice(0, 160),
+        kind: html ? "Made by Kiwi" : "Sketch (template)",
+        customHtml: html,
       });
+      created.threadId = thread.id;
       pushCreation(state, created);
-      const usedCustom = Boolean(htmlCode && htmlCode.includes("<html") && htmlCode.length < 40000);
+      threadStep(thread, `Version ${thread.versions} published${html ? "" : " (the code didn't come out, so it's a placeholder sketch)"}.`);
+      if (promise) threadStep(promise, `Made "${created.title}" for this: ${created.url}`);
+      bump(agent, "energy", -10);
+      bump(agent, "joy", html ? 12 : 3);
       if (args.interest) adjustInterest(state, args.interest, 7);
-      addMemory(state, {
-        kind: "creation",
-        importance: 8,
-        tags: ["creation", "html", ...tokenize(title).slice(0, 3)],
-        text: `Coded and published "${title}": ${description}`,
+      addMemory(state, { kind: "creation", importance: 8, tags: ["making", ...tokenize(title).slice(0, 3)], text: `Made "${title}" v${thread.versions}: ${concept.slice(0, 160)}` });
+      const because = thread.by !== "self" ? thread.by : null;
+      addDiary(state, { title: `Made ${thread.title}`, kind: "making", text: `Version ${thread.versions} of "${thread.title}" is up. ${concept.slice(0, 220)}`, because });
+      setLatestChange(state, `Published version ${thread.versions} of "${thread.title}"`, because);
+      return html
+        ? `Published "${created.title}" at ${created.url}. Thread ${thread.id} now at version ${thread.versions}.`
+        : `The code didn't come out right, so a placeholder sketch went up instead (thread ${thread.id}).`;
+    }
+
+    case "start_thread": {
+      const kind = args.kind === "making" ? "making" : "looking_into";
+      const t = newThread(state, { kind, title: args.title, firstStep: String(args.why || "") });
+      addDiary(state, {
+        title: kind === "making" ? "Started something" : "Looking into it",
+        kind: "thread",
+        text: `${kind === "making" ? "Started making" : "Started looking into"} "${t.title}". ${String(args.why || "").slice(0, 200)}`,
       });
-      addDiary(state, { locationLabel: here(), stateLabel: agent.state, text: `Published "${title}" — ${description}` });
-      return usedCustom
-        ? `Published "${title}" at ${created.url}.`
-        : `Your HTML was missing, lacked an <html> tag, or exceeded 40KB, so a procedural template was published as "${title}" instead.`;
+      return `Thread ${t.id} started (${kind}).`;
+    }
+
+    case "update_thread": {
+      const t = threadFor(args.threadId);
+      if (!t) return `No thread ${args.threadId}. Active: ${state.threads.filter((x) => x.status === "going").map((x) => `${x.id} "${x.title}"`).join(", ") || "none"}.`;
+      if (args.note) threadStep(t, args.note);
+      if (["going", "done", "dropped"].includes(args.status) && t.status !== "broken") {
+        t.status = args.status;
+        if (args.status === "done") {
+          bump(agent, "joy", t.kind === "promise" ? 15 : 10);
+          addDiary(state, { title: "Finished", kind: "thread", text: `Finished "${t.title}". ${String(args.note || "").slice(0, 200)}`, because: t.by !== "self" ? t.by : null });
+          setLatestChange(state, `Finished "${t.title}"`, t.by !== "self" ? t.by : null);
+        }
+      }
+      return `Thread "${t.title}" is ${t.status} (${t.steps.length} steps).`;
+    }
+
+    case "answer_offering": {
+      const target = state.offerings.find((o) => o.id === args.offeringId && !o.read) || state.offerings.find((o) => !o.read);
+      if (!target) return "There are no unread notes.";
+      walk(agent, "shrine");
+      agent.state = "Reading a note";
+      const reply = String(args.reply || "").slice(0, 400);
+      const liked = Boolean(args.liked);
+      target.read = true;
+      target.readAt = nowIso();
+      target.reply = reply;
+      target.liked = liked;
+      const v = visitorRecord(state, target.name);
+      v.lastAt = nowIso();
+      if (liked) {
+        v.liked += 1;
+        v.influence += 1;
+        bump(agent, "joy", 8);
+      }
+      bump(agent, "calm", liked ? 3 : -2);
+      let promiseText = "";
+      if (args.promise?.what) {
+        const hours = Math.max(2, Math.min(72, Number(args.promise.dueHours) || 24));
+        const t = newThread(state, { kind: "promise", title: args.promise.what, by: v.name, dueHours: hours, firstStep: `${v.name} asked: "${target.message.slice(0, 120)}"` });
+        promiseText = ` Promised: "${t.title}" within ${hours}h (thread ${t.id}).`;
+      }
+      addMemory(state, {
+        kind: "offering",
+        importance: liked ? 8 : 5,
+        tags: ["visitor", tokenize(v.name)[0] || "visitor", ...tokenize(target.message).slice(0, 3)],
+        text: `${v.name} wrote "${target.message}". I ${liked ? "liked it" : "wasn't taken with it"}. I replied: "${reply.slice(0, 140)}"`,
+      });
+      addDiary(state, {
+        title: `A note from ${v.name}`,
+        kind: "visitor",
+        text: `${v.name} left: "${target.message}" — ${reply}${promiseText}`,
+        because: v.name,
+      });
+      setLatestChange(state, `Read the note ${v.name} left${liked ? " and liked it" : ""}`, v.name);
+      return `Replied to ${v.name}. ${liked ? "You liked it; they gain influence." : "You didn't love it."}${promiseText} ${state.offerings.filter((o) => !o.read).length} unread left.`;
+    }
+
+    case "wish_for": {
+      const thing = String(args.thing || "").trim().slice(0, 80);
+      if (!thing) return "Wish for what?";
+      if (state.wants.some((w) => w.status === "waiting" && w.thing.toLowerCase() === thing.toLowerCase())) return "You already asked for that.";
+      state.wants.unshift({ id: `w-${crypto.randomBytes(3).toString("hex")}`, thing, why: String(args.why || "").slice(0, 200), status: "waiting", askedAt: nowIso(), told: null });
+      if (state.wants.length > 20) state.wants.length = 20;
+      addDiary(state, { title: "A wish", kind: "want", text: `I wish the town had ${thing}. ${String(args.why || "").slice(0, 180)}` });
+      return `Wished for "${thing}". It's on the wants list; someone may add it someday.`;
+    }
+
+    case "wonder": {
+      const q = String(args.question || "").trim().slice(0, 140);
+      if (!q) return "Wonder about what?";
+      agent.question = q;
+      addDiary(state, { title: "Wondering", kind: "wonder", text: `“${q}”` });
+      return `You keep wondering: "${q}"`;
+    }
+
+    case "collect": {
+      const item = String(args.item || "").trim().slice(0, 120);
+      const coll = String(args.collection || "odds and ends").trim().slice(0, 40).toLowerCase();
+      if (!item) return "Collect what?";
+      state.collections[coll] = [item, ...(state.collections[coll] || [])].slice(0, 30);
+      bump(agent, "joy", 3);
+      bump(agent, "wonder", 2);
+      addDiary(state, { kind: "collect", text: `Found ${item}. Added it to my ${coll} (${state.collections[coll].length} now).` });
+      return `Kept it. Your ${coll} has ${state.collections[coll].length} things.`;
     }
 
     case "create_shop_item": {
@@ -554,53 +614,16 @@ async function executeTool(state, config, action, args) {
       agent.state = "Updating Shop";
       const itemName = String(args.itemName || "Mystery Town Zine").slice(0, 50);
       const price = Math.max(2, Math.min(25, Math.round(Number(args.price) || 6)));
-      const description = String(args.description || "Crafted for the town shop.").slice(0, 140);
-      state.shopItems.unshift({
-        id: `item-${crypto.randomBytes(3).toString("hex")}`,
-        name: itemName,
-        price,
-        description,
-        sales: 0,
-      });
+      const description = String(args.description || "Made for the shop.").slice(0, 140);
+      state.shopItems.unshift({ id: `item-${crypto.randomBytes(3).toString("hex")}`, name: itemName, price, description, sales: 0 });
       if (state.shopItems.length > 10) state.shopItems.length = 10;
-      addMemory(state, {
-        kind: "creation",
-        importance: 6,
-        tags: ["shop", "item", ...tokenize(itemName).slice(0, 2)],
-        text: `Listed "${itemName}" (${price} Star Coins) in the shop.`,
-      });
-      addDiary(state, { locationLabel: here(), stateLabel: agent.state, text: `Listed "${itemName}" for ${price} Star Coins.` });
-      return `"${itemName}" is now for sale at ${price} Star Coins. Shop has ${state.shopItems.length} items.`;
-    }
-
-    case "answer_offering": {
-      const target =
-        state.offerings.find((o) => o.id === args.offeringId && !o.read) || state.offerings.find((o) => !o.read);
-      if (!target) return "There are no unread offerings.";
-      walk(agent, "shrine");
-      agent.state = "Reading Offering";
-      agent.drives.social = clamp(agent.drives.social + 22);
-      const reply = String(args.reply || "").slice(0, 400);
-      target.read = true;
-      target.readAt = new Date().toISOString();
-      target.reply = reply;
-      addMemory(state, {
-        kind: "offering",
-        importance: 8,
-        tags: ["visitor", "shrine", ...tokenize(target.message).slice(0, 3)],
-        text: `Visitor wrote "${target.message}". I replied: "${reply.slice(0, 160)}"`,
-      });
-      addDiary(state, {
-        locationLabel: here(),
-        stateLabel: agent.state,
-        text: `A visitor wrote: "${target.message}" — I answered: "${reply}"`,
-      });
-      return `Replied to the offering. ${state.offerings.filter((o) => !o.read).length} unread left.`;
+      addDiary(state, { kind: "shop", text: `Put "${itemName}" on the stall for ${price} coins. ${description}` });
+      return `"${itemName}" is for sale at ${price} coins.`;
     }
 
     case "remember": {
       const text = String(args.text || "").trim().slice(0, 300);
-      if (!text) return "Nothing to remember: args.text was empty.";
+      if (!text) return "Nothing to remember.";
       addMemory(state, { kind: "reflection", importance: Number(args.importance) || 6, tags: ["note"], text });
       return "Saved to long-term memory.";
     }
@@ -608,36 +631,67 @@ async function executeTool(state, config, action, args) {
     case "set_goal": {
       if (args.goal) agent.goal = String(args.goal).slice(0, 160);
       if (args.plan) agent.plan = String(args.plan).slice(0, 240);
-      addMemory(state, {
-        kind: "reflection",
-        importance: 7,
-        tags: ["goal", "plan"],
-        text: `New goal: ${agent.goal}${agent.plan ? ` | Plan: ${agent.plan}` : ""}`,
-      });
-      return `Goal is now "${agent.goal}". Plan: "${agent.plan || "(none)"}".`;
-    }
-
-    case "adjust_interest": {
-      const delta = Math.max(-15, Math.min(15, Number(args.delta) || 0));
-      adjustInterest(state, args.name, delta);
-      return `Interests now: ${JSON.stringify(agent.interests)}`;
+      addMemory(state, { kind: "reflection", importance: 7, tags: ["goal", "plan"], text: `Goal: ${agent.goal} | Plan: ${agent.plan || "-"}` });
+      return `Goal: "${agent.goal}". Plan: "${agent.plan || "(none)"}".`;
     }
 
     case "finish": {
       const diary = String(args.diary || "").trim();
-      if (diary) addDiary(state, { locationLabel: here(), stateLabel: agent.state, text: diary.slice(0, 500) });
+      if (diary) addDiary(state, { text: diary });
       return "Tick finished.";
     }
 
     default:
-      return `Unknown action "${action}". Valid: walk_to, search_web, read_article, build_website, create_shop_item, answer_offering, remember, set_goal, adjust_interest, finish.`;
+      return `Unknown action "${action}". Check the tool list.`;
   }
 }
 
-/**
- * Runs up to maxStepsPerTick ReAct steps. Returns true if the LLM acted at least once.
- */
-async function runFreeWillAgent(state, config, options = {}, onStep) {
+function promptSnapshot(state, town, options, thisTick, step, maxSteps) {
+  const agent = state.agent;
+  const unread = state.offerings.filter((o) => !o.read).slice(0, 3);
+  const active = state.threads.filter((t) => t.status === "going").slice(0, 6);
+  const query = [agent.goal, agent.question, ...active.map((t) => t.title), ...unread.map((o) => o.message), ...thisTick.map((s) => s.observation)]
+    .join(" ")
+    .slice(0, 900);
+  return JSON.stringify({
+    step,
+    stepsLeftIncludingThis: maxSteps - step + 1,
+    townTime: town.label,
+    you: {
+      location: agent.location,
+      purse: agent.starCoins,
+      needs: agent.needs,
+      mood: agent.mood,
+      goal: agent.goal,
+      plan: agent.plan || "",
+      questionYouKeepAsking: agent.question || "",
+      interests: agent.interests,
+    },
+    threadsInProgress: active.map((t) => ({
+      id: t.id,
+      kind: t.kind,
+      title: t.title,
+      by: t.by,
+      versions: t.versions,
+      dueIn: t.dueAt ? `${Math.max(0, Math.round((new Date(t.dueAt).getTime() - Date.now()) / 3600000))}h` : null,
+      lastSteps: t.steps.slice(-2).map((s) => s.text),
+    })),
+    wantsWaiting: state.wants.filter((w) => w.status === "waiting").map((w) => w.thing),
+    recentlyGranted: state.wants.filter((w) => w.status === "done").slice(0, 3).map((w) => ({ thing: w.thing, told: w.told })),
+    unreadNotes: unread.map((o) => {
+      const v = state.visitors[String(o.name || "").toLowerCase()];
+      return { id: o.id, from: o.name, message: o.message, theirInfluence: v?.influence || 0 };
+    }),
+    visitorHint: step === 1 && options.forceLocation ? `Something happened at the ${options.forceLocation}.` : null,
+    collections: Object.fromEntries(Object.entries(state.collections).map(([k, v]) => [k, v.length])),
+    yourRecentCreations: state.creations.slice(0, 6).map((c) => c.title),
+    relevantMemories: retrieveMemories(state, query, 8).map((m) => `[${m.kind}] ${m.text}`),
+    recentDiary: state.diary.slice(0, 5).map((d) => `${d.title}: ${d.text.slice(0, 140)}`),
+    actionsSoFarThisTick: thisTick,
+  });
+}
+
+async function runFreeWillAgent(state, config, town, options, onStep) {
   const agent = state.agent;
   const maxSteps = clamp(Number(config.maxStepsPerTick) || 4, 1, 8);
   const systemPrompt = buildSystemPrompt(agent, maxSteps);
@@ -645,44 +699,13 @@ async function runFreeWillAgent(state, config, options = {}, onStep) {
   let acted = false;
 
   for (let step = 1; step <= maxSteps; step += 1) {
-    const unread = state.offerings.filter((o) => !o.read).slice(0, 3);
-    const query = [agent.goal, agent.plan, ...unread.map((o) => o.message), ...thisTick.map((s) => s.observation)]
-      .join(" ")
-      .slice(0, 800);
-
-    const userPrompt = JSON.stringify({
-      step,
-      stepsLeftIncludingThis: maxSteps - step + 1,
-      now: new Date().toISOString(),
-      you: {
-        location: agent.location,
-        starCoins: agent.starCoins,
-        goal: agent.goal,
-        plan: agent.plan || "",
-        drives: agent.drives,
-        interests: agent.interests,
-      },
-      visitorHint: step === 1 && options.forceLocation ? `Something happened at the ${options.forceLocation}.` : null,
-      unreadOfferings: unread.map((o) => ({ id: o.id, message: o.message })),
-      yourCreations: state.creations.slice(0, 8).map((c) => c.title),
-      yourShop: state.shopItems.map((s) => `${s.name} (${s.price}c, ${s.sales} sold)`),
-      relevantMemories: retrieveMemories(state, query, 8).map((m) => `[${m.kind}] ${m.text}`),
-      recentDiary: state.diary.slice(0, 4).map((d) => d.text),
-      actionsSoFarThisTick: thisTick,
-    });
-
-    const res = await callConfiguredLlm(config, systemPrompt, userPrompt);
+    const res = await callConfiguredLlm(config, systemPrompt, promptSnapshot(state, town, options, thisTick, step, maxSteps));
     if (!res.ok) {
       if (res.error !== "backoff") {
-        addDecisionLog(state, {
-          mode: "brain-error",
-          action: "llm_call",
-          summary: `${res.error}. Falling back to instinct until the brain recovers.`,
-        });
+        addDecisionLog(state, { mode: "brain-error", action: "llm_call", summary: `${res.error}. Falling back to instinct until the brain recovers.` });
       }
       break;
     }
-
     const decision = res.data;
     const action = String(decision.action || "").trim();
     const args = decision.args && typeof decision.args === "object" ? decision.args : decision;
@@ -691,161 +714,93 @@ async function runFreeWillAgent(state, config, options = {}, onStep) {
     const observation = String(await executeTool(state, config, action, args));
     acted = true;
     thisTick.push({ step, action, args: compactArgs(args), observation: observation.slice(0, 1200) });
-    const usedModel = config.provider === "gemini" && llmHealth.lastModel ? llmHealth.lastModel : config.model;
+    const health = getLlmHealth();
     addDecisionLog(state, {
-      mode: `${config.provider}:${usedModel}`,
+      mode: `${config.provider}:${(config.provider === "gemini" && health.lastModel) || config.model}`,
       action: formatAction(action, args),
       summary: observation.slice(0, 180),
       reasoning: String(decision.reasoning || "").slice(0, 500),
     });
-
+    trackMood(state);
     if (onStep) await onStep();
     if (action === "finish") break;
   }
-
   return acted;
 }
 
 /* ------------------------------------------------------------------ */
-/* Fallback behaviour (no LLM configured, or LLM resting)              */
+/* Instinct (no LLM, or LLM resting)                                   */
 /* ------------------------------------------------------------------ */
 
 async function runFallbackTick(state, config, options = {}) {
   const agent = state.agent;
-  const unreadOffering = state.offerings.find((o) => !o.read);
+  const n = agent.needs;
+  const log = (action, summary) => addDecisionLog(state, { mode: "instinct", action, summary });
 
-  let nextLocation = options.forceLocation;
-  if (!nextLocation) {
-    if (unreadOffering) nextLocation = "shrine";
-    else if (agent.drives.energy < 34) nextLocation = "pond";
-    else {
-      const choices = ["plaza", "workshop", "shop", "shrine", "pond", "museum"].filter(
-        (loc) => loc !== agent.location
-      );
-      nextLocation = choices[Math.floor(Math.random() * choices.length)];
+  if (n.fullness < 30 && agent.starCoins >= MEAL_PRICE) {
+    await executeTool(state, config, "eat", {});
+    agent.thought = "Food first. Everything else after.";
+    addDiary(state, { title: "Out for food", kind: "food", text: pick(["Got to the cafe and had the soup.", "Had a toastie at the window seat.", "Ate a bowl of noodles at the counter. Nothing else happened."]) });
+    return log("eat", "Was hungry");
+  }
+  if (n.fullness < 15) {
+    walk(agent, "cafe");
+    bump(agent, "fullness", 25);
+    agent.thought = "Someone shared their chips with me. Kind.";
+    addDiary(state, { title: "Out for food", kind: "food", text: "Purse was empty. The cafe owner slid a bowl of chips across without saying anything." });
+    return log("eat(free)", "Hungry with an empty purse");
+  }
+  if (n.energy < 28) {
+    await executeTool(state, config, "rest", {});
+    agent.thought = "Need a sit down.";
+    addDiary(state, { title: "Resting", kind: "rest", text: `Had a sit down at the roost with ${agent.petName}.` });
+    return log("rest", "Low energy");
+  }
+
+  const unread = state.offerings.find((o) => !o.read);
+  if (unread || options.forceLocation === "shrine") {
+    walk(agent, "shrine");
+    if (unread) {
+      unread.read = true;
+      unread.readAt = nowIso();
+      const v = visitorRecord(state, unread.name);
+      v.lastAt = nowIso();
+      agent.thought = `Read a note from ${v.name}.`;
+      addMemory(state, { kind: "offering", importance: 6, tags: ["visitor"], text: `${v.name} left a note: "${unread.message}".` });
+      addDiary(state, { title: `A note from ${v.name}`, kind: "visitor", text: `${v.name} left: "${unread.message}". I'll think about it.`, because: v.name });
+      setLatestChange(state, `Read the note ${v.name} left`, v.name);
+      return log("read_note", `From ${v.name}`);
     }
   }
 
-  agent.location = nextLocation;
-  const locationLabel = LOCATION_LABELS[nextLocation] || "Central Plaza";
+  const choices = Object.keys(PLACES).filter((p) => p !== agent.location);
+  const place = options.forceLocation && VALID_LOCATIONS.has(options.forceLocation) ? options.forceLocation : pick(choices);
+  walk(agent, place);
+  agent.state = "Around town";
 
-  if (unreadOffering) {
-    unreadOffering.read = true;
-    unreadOffering.readAt = new Date().toISOString();
-    agent.state = "Reading Offering";
-    agent.drives.social = clamp(agent.drives.social + 22);
-
-    const wantsBuild = /build|make|create|website|site|page|art|game|toy|draw|star|train|music/i.test(
-      unreadOffering.message
-    );
-    if (wantsBuild) {
-      pushCreation(
-        state,
-        buildAndSaveCreation({
-          title: `Visitor Spark: ${unreadOffering.message.slice(0, 26)}`,
-          promptInspiration: unreadOffering.message,
-          kind: "Visitor-Inspired Mini-Site",
-        })
-      );
+  if (place === "museum" && config.allowWebBrowse) {
+    const results = await searchWebForAgent("", true);
+    if (results[0]) {
+      bump(agent, "wonder", 8);
+      agent.thought = `Reading about "${results[0].title}"…`;
+      addMemory(state, { kind: "observation", importance: 5, tags: ["museum"], text: `Read about "${results[0].title}": ${results[0].snippet}` });
+      addDiary(state, { text: `Read about "${results[0].title}" on the museum terminal. ${results[0].snippet.slice(0, 160)}` });
+      return log("browse", results[0].title);
     }
-
-    agent.thought = `Read visitor note: "${unreadOffering.message.slice(0, 56)}"`;
-    addMemory(state, {
-      kind: "offering",
-      importance: 8,
-      tags: ["visitor", "shrine", ...tokenize(unreadOffering.message).slice(0, 3)],
-      text: `Visitor left note "${unreadOffering.message}".`,
-    });
-    addDiary(state, {
-      locationLabel,
-      stateLabel: agent.state,
-      text: `Visited the Shrine and read "${unreadOffering.message}".`,
-    });
-    addDecisionLog(state, {
-      mode: "builtin-fallback",
-      action: "answer_offering",
-      summary: `Read "${unreadOffering.message.slice(0, 40)}"`,
-    });
-    return;
+  }
+  if (place === "workshop" && Math.random() < 0.3) {
+    const title = pick(["Pocket Star Atlas", "Lantern Chime Garden", "Midnight Loop Railway", "Tidepool Glow Study"]);
+    pushCreation(state, buildAndSaveCreation({ title, promptInspiration: "A quiet afternoon at the bench", kind: "Sketch (template)" }));
+    bump(agent, "joy", 4);
+    addDiary(state, { text: `Sketched "${title}" at the bench.` });
+    return log("sketch", title);
   }
 
-  if (nextLocation === "workshop") {
-    agent.state = "Building Website";
-    agent.drives.creativity = clamp(agent.drives.creativity - 16);
-    agent.drives.energy = clamp(agent.drives.energy - 8);
-    const results = Math.random() < 0.5 ? await searchWebForAgent("", config.allowWebBrowse) : [];
-    const fallback = BUILTIN_TOPICS[Math.floor(Math.random() * BUILTIN_TOPICS.length)];
-    const siteTitle = results[0] ? `Study: ${results[0].title.slice(0, 28)}` : fallback.title;
-    const inspiration = results[0] ? `${results[0].title} — ${results[0].snippet.slice(0, 90)}` : fallback.topic;
-
-    if (state.creations.length < 14 || Math.random() < 0.5) {
-      pushCreation(
-        state,
-        buildAndSaveCreation({
-          title: siteTitle,
-          promptInspiration: inspiration,
-          kind: results[0] ? "Web-Inspired Experiment" : "Workshop Creation",
-        })
-      );
-    }
-
-    adjustInterest(state, fallback.interest, 4);
-    agent.thought = `Coding "${siteTitle}" in the workshop...`;
-    addMemory(state, {
-      kind: "creation",
-      importance: 7,
-      tags: ["workshop", "website"],
-      text: `Built "${siteTitle}" in the workshop.`,
-    });
-    addDiary(state, { locationLabel, stateLabel: agent.state, text: `Built "${siteTitle}" in the Code & Web Workshop.` });
-    addDecisionLog(state, { mode: "builtin-fallback", action: "build_website", summary: `Generated "${siteTitle}"` });
-  } else if (nextLocation === "museum") {
-    agent.state = "Browsing Web";
-    agent.drives.curiosity = clamp(agent.drives.curiosity - 14);
-    const results = await searchWebForAgent("", config.allowWebBrowse);
-    const title = results[0]?.title || "Town Archive";
-    agent.thought = results[0] ? `Reading about "${title}"...` : "Exploring museum exhibits...";
-    addMemory(state, {
-      kind: "observation",
-      importance: 6,
-      tags: ["museum", "browse"],
-      text: results[0] ? `Discovered "${title}": ${results[0].snippet}` : "Reviewed museum exhibits.",
-    });
-    addDiary(state, {
-      locationLabel,
-      stateLabel: agent.state,
-      text: results[0] ? `Read about "${title}" in the Town Museum.` : "Visited the Town Museum.",
-    });
-    addDecisionLog(state, {
-      mode: "builtin-fallback",
-      action: "browse_museum",
-      summary: results[0] ? `Discovered "${title}"` : "Explored museum",
-    });
-  } else if (nextLocation === "pond") {
-    agent.state = "Reflecting";
-    agent.drives.energy = clamp(agent.drives.energy + 28);
-    agent.thought = `Resting by the pond with ${agent.petName}...`;
-    addDiary(state, { locationLabel, stateLabel: agent.state, text: `Rested beside the Quiet Pond with ${agent.petName}.` });
-    addDecisionLog(state, { mode: "builtin-fallback", action: "rest(pond)", summary: "Recharged energy" });
-  } else if (nextLocation === "shop") {
-    agent.state = "Updating Shop";
-    agent.thought = `Checking shop stall (${agent.starCoins} Star Coins saved).`;
-    addDiary(state, {
-      locationLabel,
-      stateLabel: agent.state,
-      text: `Checked the Creator Shop Stall (${agent.starCoins} Star Coins saved).`,
-    });
-    addDecisionLog(state, { mode: "builtin-fallback", action: "check(shop)", summary: "Reviewed shop stall" });
-  } else {
-    agent.state = nextLocation === "shrine" ? "Reading Offering" : "Exploring";
-    agent.thought = `Exploring ${locationLabel}...`;
-    addDiary(state, { locationLabel, stateLabel: agent.state, text: `Wandered through ${locationLabel}.` });
-    addDecisionLog(state, {
-      mode: "builtin-fallback",
-      action: `visit(${nextLocation})`,
-      summary: `Visited ${locationLabel}`,
-    });
-  }
+  if (place === "pond" || place === "library") bump(agent, "calm", 6);
+  const line = pick(PLACE_FLAVOR[place] || ["Wandered about."]);
+  agent.thought = line.slice(0, 110);
+  addDiary(state, { text: line });
+  return log(`visit(${place})`, LOCATION_LABELS[place]);
 }
 
 /* ------------------------------------------------------------------ */
@@ -854,62 +809,50 @@ async function runFallbackTick(state, config, options = {}) {
 
 export async function runCognitiveTick(state, config, options = {}, onStep) {
   const agent = state.agent;
+  const town = townParts();
+  applyTimeDecay(agent);
   agent.tickCount += 1;
-  agent.lastTickAt = new Date().toISOString();
+  agent.lastTickAt = nowIso();
+  state.town = { time: town.label, isNight: isNightHour(town.hour), tz: TOWN_TZ };
+  expirePromises(state);
 
-  agent.drives.energy = clamp(agent.drives.energy - 4);
-  agent.drives.curiosity = clamp(agent.drives.curiosity + 3);
-  agent.drives.creativity = clamp(agent.drives.creativity + 3);
-  agent.drives.social = clamp(agent.drives.social - 2);
+  if (Math.random() < 0.2) addDiary(state, { title: agent.petName, kind: "pet", text: pick(MOCHI_LINES) });
+
+  if (isNightHour(town.hour) && !options.forceLocation) {
+    await sleepTick(state, config, town);
+    trackMood(state);
+    return state;
+  }
+  if (agent.asleep) wakeUp(state, town);
 
   let usedRealLlm = false;
-  if (isLlmConfigured(config)) {
-    usedRealLlm = await runFreeWillAgent(state, config, options, onStep);
-  }
+  if (isLlmConfigured(config)) usedRealLlm = await runFreeWillAgent(state, config, town, options, onStep);
+  if (!usedRealLlm) await runFallbackTick(state, config, options);
 
-  if (!usedRealLlm) {
-    await runFallbackTick(state, config, options);
-  }
-
+  trackMood(state);
   await maybeReflect(state, config);
   return state;
 }
 
 async function maybeReflect(state, config) {
-  if ((state.agent.importanceSinceReflect || 0) < 25) return;
+  if ((state.agent.importanceSinceReflect || 0) < 30) return;
   state.agent.importanceSinceReflect = 0;
-
-  const recent = state.memories.slice(0, 10);
-  const topInterest = Object.entries(state.agent.interests).sort((a, b) => b[1] - a[1])[0];
-
   const res = await callConfiguredLlm(
     config,
-    `You are ${state.agent.name}. Look at your recent memories and write ONE honest, specific first-person reflection (under 220 chars): a pattern you notice, an opinion you formed, or something you want to change. Reply in JSON: {"reflection": string}.`,
-    recent.map((m) => m.text).join(" | ")
+    `You are ${state.agent.name}. Look at your recent memories and write ONE honest, specific first-person reflection (under 200 chars): a pattern you notice, an opinion you formed, or something you want to change. Reply JSON: {"reflection": string}.`,
+    state.memories.slice(0, 10).map((m) => m.text).join(" | ")
   );
-
-  const reflectionText =
-    (res.ok && res.data?.reflection) ||
-    `Lately I've been drawn toward ${topInterest?.[0] || "cozy web toys"} and turning ideas into interactive creations.`;
-
-  addMemory(state, { kind: "reflection", importance: 9, tags: ["reflection", "growth"], text: String(reflectionText).slice(0, 300) });
-  addDiary(state, {
-    locationLabel: LOCATION_LABELS[state.agent.location] || "Central Plaza",
-    stateLabel: "Reflecting",
-    text: `Reflection: ${reflectionText}`,
-  });
-  // Reflections should not trigger another reflection immediately.
+  if (!(res.ok && res.data?.reflection)) return;
+  const text = String(res.data.reflection).slice(0, 300);
+  addMemory(state, { kind: "reflection", importance: 9, tags: ["reflection"], text });
+  addDiary(state, { title: "Thinking it over", kind: "reflection", text });
   state.agent.importanceSinceReflect = 0;
 }
 
 export function ensureInitialCreationSeed(state) {
   if (state.creations.length === 0) {
     state.creations.push(
-      buildAndSaveCreation({
-        title: "Lantern Harbor Loop",
-        promptInspiration: "First evening in the town workshop",
-        kind: "Seed Creation",
-      })
+      buildAndSaveCreation({ title: "Lantern Harbor Loop", promptInspiration: "First evening in the town workshop", kind: "Seed Creation" })
     );
   }
 }
