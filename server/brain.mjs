@@ -113,29 +113,53 @@ function moodWord(v) {
 /**
  * Smallville-inspired retrieval: combines recency, importance, and keyword overlap.
  */
+const STOPWORDS = new Set("the and for that this with was are you your but not have from they them there then than what when where which who will would could should about into just like more some very been were had has its it's i'm i've our out all can".split(" "));
+const MAX_MEMORIES = 600;
+
+function memTokens(mem) {
+  return [...tokenize(mem.text), ...(mem.tags || []).map((t) => String(t).toLowerCase())].filter((w) => !STOPWORDS.has(w));
+}
+
+/**
+ * Long-term recall: BM25 relevance over all memories, plus importance and a
+ * days-scale recency, so a relevant memory from weeks ago can still surface.
+ */
 export function retrieveMemories(state, queryText, limit = 6) {
-  const queryTokens = new Set(tokenize(queryText));
+  const mems = state.memories;
+  if (!mems.length) return [];
+  const query = [...new Set(tokenize(queryText).filter((w) => !STOPWORDS.has(w)))];
+  const docs = mems.map(memTokens);
+  const avgLen = docs.reduce((s, d) => s + d.length, 0) / docs.length || 1;
+  const df = new Map();
+  for (const d of docs) for (const t of new Set(d)) df.set(t, (df.get(t) || 0) + 1);
   const now = Date.now();
-  return [...state.memories]
-    .map((mem) => {
-      const ageMinutes = Math.max(0, (now - new Date(mem.timestamp).getTime()) / 60000);
-      const recency = Math.exp(-0.015 * ageMinutes);
-      const importance = (mem.importance || 5) / 10;
-      const memTokens = new Set([...tokenize(mem.text), ...(mem.tags || []).map((t) => String(t).toLowerCase())]);
-      let overlap = 0;
-      for (const tok of queryTokens) if (memTokens.has(tok)) overlap += 1;
-      const relevance = queryTokens.size > 0 ? Math.min(1, overlap / 3) : 0.25;
-      return { mem, score: recency * 0.35 + importance * 0.35 + relevance * 0.45 };
-    })
-    .sort((a, b) => b.score - a.score)
-    .slice(0, limit)
-    .map((e) => e.mem);
+  const scored = mems.map((mem, i) => {
+    const d = docs[i];
+    let bm25 = 0;
+    for (const q of query) {
+      const tf = d.filter((t) => t === q).length;
+      if (!tf) continue;
+      const idf = Math.log(1 + (mems.length - (df.get(q) || 0) + 0.5) / ((df.get(q) || 0) + 0.5));
+      bm25 += (idf * tf * 2.2) / (tf + 1.2 * (0.25 + 0.75 * (d.length / avgLen)));
+    }
+    const ageDays = Math.max(0, (now - new Date(mem.timestamp).getTime()) / 86400000);
+    const recency = Math.pow(0.5, ageDays / 3); // half-life of three days
+    const importance = (mem.importance || 5) / 10;
+    const relevance = query.length ? Math.min(1, bm25 / 6) : 0.2;
+    return { mem, score: relevance * 0.6 + importance * 0.25 + recency * 0.25 };
+  });
+  return scored.sort((a, b) => b.score - a.score).slice(0, limit).map((e) => e.mem);
 }
 
 function addMemory(state, { kind, importance, tags, text }) {
   const entry = { id: crypto.randomUUID(), timestamp: nowIso(), kind, importance: clamp(importance, 1, 10), tags, text };
   state.memories.unshift(entry);
-  if (state.memories.length > 100) state.memories.length = 100;
+  if (state.memories.length > MAX_MEMORIES) {
+    // forget the least important of the older half, not simply the oldest
+    const older = state.memories.slice(MAX_MEMORIES / 2);
+    const forget = older.reduce((lo, m) => ((m.importance || 5) < (lo.importance || 5) ? m : lo), older[older.length - 1]);
+    state.memories.splice(state.memories.indexOf(forget), 1);
+  }
   state.agent.importanceSinceReflect = (state.agent.importanceSinceReflect || 0) + entry.importance;
   return entry;
 }
@@ -489,6 +513,7 @@ Tools (pick exactly ONE per step):
 - quote_commission {"id": string, "priceUsd": number 3-100, "note": string}  — quote a visitor's commission request (your owner approves it and handles payment).
 - decline_commission {"id": string, "reason": string}  — say no to a request you don't want to or can't do.
 - deliver_commission {"id": string, "concept": string}  — make and deliver a PAID commission as a web page.
+- recall {"about": string}  — search your long-term memory for anything you've experienced, read or been told about something.
 - notify_owner {"subject": string, "message": string}  — email your owner directly about something that really matters (max 3 a day).
 - create_shop_item {"itemName": string, "price": 2-25, "description": string}
 - remember {"text": string, "importance": 1-10}
@@ -971,6 +996,14 @@ async function executeTool(state, config, action, args) {
       setLatestChange(state, `Delivered a commission for ${c.visitor}`);
       tell("creation", `Kiwi delivered ${c.visitor}'s commission`, `Done: ${publicUrl(created.url)}`);
       return `Delivered at ${created.url}. +5 coins.`;
+    }
+
+    case "recall": {
+      const about = String(args.about || "").trim().slice(0, 120);
+      if (!about) return "Recall what?";
+      const found = retrieveMemories(state, about, 6);
+      if (!found.length) return "Nothing comes to mind.";
+      return `You remember:\n${found.map((m) => `- (${m.timestamp.slice(0, 10)}, ${m.kind}) ${m.text}`).join("\n")}`;
     }
 
     case "notify_owner": {
