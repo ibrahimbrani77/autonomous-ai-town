@@ -51,6 +51,7 @@ function cleanHttpsUrl(raw) {
 export function findPending(state, kind, id) {
   if (kind === "product") return state.products.find((p) => p.id === id) || null;
   if (kind === "want") return state.wants.find((w) => w.id === id) || null;
+  if (kind === "post") return (state.posts || []).find((p) => p.id === id) || null;
   if (kind === "commission" || kind === "commissionpaid") return (state.commissions || []).find((c) => c.id === id) || null;
   return null;
 }
@@ -61,6 +62,7 @@ export function isPending(kind, item) {
     ((kind === "product" && item.status === "proposed") ||
       (kind === "want" && item.status === "waiting") ||
       (kind === "commission" && item.status === "quoted") ||
+      (kind === "post" && item.status === "draft") ||
       (kind === "commissionpaid" && item.status === "approved"))
   );
 }
@@ -89,7 +91,7 @@ const joy = (state, d) => {
 };
 
 /** One decision path for everything Kiwi asks the owner for. Returns { ok, message }. */
-export function decide(state, kind, id, decision, { paymentLink = "", note = "", build = false } = {}) {
+export function decide(state, kind, id, decision, { paymentLink = "", note = "", build = false, text = "" } = {}) {
   const item = findPending(state, kind, id);
   if (!item) return { ok: false, message: "Not found." };
   if (!isPending(kind, item)) return { ok: false, message: "This was already decided." };
@@ -113,6 +115,18 @@ export function decide(state, kind, id, decision, { paymentLink = "", note = "",
       memory(state, 7, ["shop", "owner", "declined"], `My owner declined "${item.title}".${ownerNote ? ` Reason: ${ownerNote}` : ""} I should learn from this.`);
     }
     return { ok: true, message: approve ? "Approved. It's live in Kiwi's shop." : "Declined. Kiwi will learn from it." };
+  }
+
+  if (kind === "post") {
+    if (approve) {
+      const edited = String(text || "").trim().slice(0, 260);
+      Object.assign(item, { status: "approved", text: edited || item.text, ownerNote, decidedAt: now });
+      diary(state, "My post was approved", "shop", `My owner OK'd my post: "${item.text.slice(0, 120)}"`);
+    } else {
+      Object.assign(item, { status: "declined", ownerNote, decidedAt: now });
+      memory(state, 6, ["social", "declined"], `My owner didn't post my draft "${item.text.slice(0, 80)}".${ownerNote ? ` Reason: ${ownerNote}` : ""}`);
+    }
+    return { ok: true, message: approve ? "Approved." : "Declined." };
   }
 
   if (kind === "commission") {
@@ -186,7 +200,10 @@ export function reviewPage(state, q) {
   if (!isPending(q.k, item)) return page("Kiwi · review", `<div class="card"><h1>Already decided</h1><p class="muted">Nothing left to do here.</p></div>`);
   const hidden = ["k", "id", "e", "t"].map((n) => `<input type="hidden" name="${n}" value="${esc(q[n])}">`).join("");
   const commissionDetails =
-    q.k === "commission"
+    q.k === "post"
+      ? `<h1>Kiwi wants to post this</h1><p class="muted">On your Bluesky account${item.link ? ` · links to ${esc(item.link)}` : ""}</p>
+         <label for="tx">Post text (you can edit it)</label><textarea id="tx" name="text" rows="4" maxlength="260">${esc(item.text)}</textarea>`
+      : q.k === "commission"
       ? `<h1>Commission from ${esc(item.visitor)}</h1><p class="muted">Kiwi quoted $${esc(item.priceUsd)}</p><p>"${esc(item.request)}"</p>${item.kiwiNote ? `<p class="muted">Kiwi: ${esc(item.kiwiNote)}</p>` : ""}
          <label for="pl">Your payment link for this (required to approve)</label>
          <input id="pl" name="paymentLink" type="url" placeholder="https://buy.stripe.com/…">`

@@ -1,5 +1,6 @@
 import http from "node:http";
 import { notifyOwner, notifyConfigured, publicUrl } from "./notify.mjs";
+import { publishToBluesky, socialConfigured } from "./social.mjs";
 import { flushNow, persistStatus, restoreFromStore } from "./persist.mjs";
 import { decide, resultPage, reviewPage, setOwnerSecret, verifyReview } from "./owner.mjs";
 import fs from "node:fs";
@@ -161,6 +162,20 @@ function sendHtml(res, statusCode, html) {
 
 function applyDecision(kind, id, decision, extra) {
   const result = decide(worldState, kind, id, decision, extra);
+  if (result.ok && kind === "post" && decision === "approve") {
+    const post = worldState.posts.find((p) => p.id === id);
+    if (!socialConfigured()) {
+      post.status = "approved-manual";
+      result.message = "Approved. Bluesky isn't connected, so copy the text from the Setup tab and post it yourself.";
+    } else {
+      post.status = "posting";
+      publishToBluesky(post.text, post.link)
+        .then((url) => Object.assign(post, { status: "posted", postUrl: url, postedAt: new Date().toISOString() }))
+        .catch((e) => Object.assign(post, { status: "failed", error: String(e.message).slice(0, 160) }))
+        .finally(() => { saveWorldState(worldState); broadcastState(); });
+      result.message = "Approved. Posting to Bluesky now.";
+    }
+  }
   if (result.ok) {
     saveWorldState(worldState);
     broadcastState();
@@ -364,7 +379,7 @@ async function handleRequest(req, res) {
         const form = await readRequestForm(req);
         const bad = verifyReview(form);
         if (bad) return sendHtml(res, 403, resultPage(bad, false));
-        const result = applyDecision(form.k, form.id, form.decision, { paymentLink: form.paymentLink, note: form.note, build: form.build === "1" });
+        const result = applyDecision(form.k, form.id, form.decision, { paymentLink: form.paymentLink, note: form.note, build: form.build === "1", text: form.text });
         return sendHtml(res, result.ok ? 200 : 400, resultPage(result.message, result.ok));
       } catch (err) {
         return sendHtml(res, 400, resultPage(err.message, false));
@@ -382,6 +397,7 @@ async function handleRequest(req, res) {
         paymentLink: body.paymentLink,
         note: body.message ?? body.note,
         build: body.build === true,
+        text: body.text,
       });
       return sendJson(res, result.ok ? 200 : 400, result.ok ? { message: result.message } : { error: result.message });
     } catch (err) {

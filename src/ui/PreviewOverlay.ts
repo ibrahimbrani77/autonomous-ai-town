@@ -344,6 +344,7 @@ export class PreviewOverlay {
           paymentLink: link,
           note,
           build: card.querySelector<HTMLInputElement>("[data-role='build']")?.checked === true,
+          text: card.querySelector<HTMLTextAreaElement>("[data-role='post-text']")?.value,
         },
         ownerToken()
       );
@@ -698,7 +699,9 @@ export class PreviewOverlay {
     const wants = (state.wants || []).filter((w) => w.status === "waiting");
     const quoted = (state.commissions || []).filter((c) => c.status === "quoted");
     const awaitingPay = (state.commissions || []).filter((c) => c.status === "approved");
-    if (!products.length && !wants.length && !quoted.length && !awaitingPay.length) {
+    const drafts = (state.posts || []).filter((p) => p.status === "draft");
+    const manual = (state.posts || []).filter((p) => p.status === "approved-manual" || p.status === "failed");
+    if (!products.length && !wants.length && !quoted.length && !awaitingPay.length && !drafts.length && !manual.length) {
       box.append(el("div", "hint", "Nothing waiting."));
       return;
     }
@@ -730,6 +733,26 @@ export class PreviewOverlay {
       pay.dataset.role = "pay-link";
       pay.placeholder = "https:// your payment link";
       card.append(pay, noteInput(), buttons());
+      box.append(card);
+    }
+    for (const p of drafts) {
+      const card = el("div", "diary-entry");
+      card.dataset.kind = "post";
+      card.dataset.id = p.id;
+      card.append(el("div", "diary-entry-meta", "wants to post on Bluesky"));
+      const tx = el("textarea", "owner-input");
+      tx.dataset.role = "post-text";
+      tx.value = p.text;
+      tx.maxLength = 260;
+      tx.rows = 3;
+      card.append(tx);
+      if (p.link) card.append(el("div", "hint", p.link));
+      card.append(buttons());
+      box.append(card);
+    }
+    for (const p of manual) {
+      const card = el("div", "diary-entry");
+      card.append(el("div", "diary-entry-meta", p.status === "failed" ? `posting failed: ${p.error || ""}` : "approved · post it yourself"), el("div", "diary-entry-text", p.link ? `${p.text}\n\n${p.link}` : p.text));
       box.append(card);
     }
     for (const c of quoted) {
