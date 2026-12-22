@@ -298,7 +298,15 @@ export class AutonomousTownPreviewScene implements GameScene {
   private applyServerState(state: WorldState, config?: BrainConfigPublic): void {
     for (const place of state.places || []) addCustomPlace(this.scene, this.town, this.shadows, place);
     this.companions.sync(state.companions || []);
-    this.posters.sync((state.creations || []).filter((c) => c.kind === "Made by Kiwi" || c.kind === "Commission").map((c) => ({ title: c.title, url: c.url, kind: c.kind })));
+    // one poster per project (its newest version), so the board shows different things
+    const onBoard = new Set<string>();
+    const pages = (state.creations || []).filter((c) => {
+      const project = c.threadId || c.id;
+      if ((c.kind !== "Made by Kiwi" && c.kind !== "Commission") || onBoard.has(project)) return false;
+      onBoard.add(project);
+      return true;
+    });
+    this.posters.sync(pages.map((c) => ({ title: c.title, url: c.url, kind: c.kind })));
     this.agent.syncFromServer(state.agent.location, state.agent.thought);
     this.overlay.syncWorldState(state, config);
   }

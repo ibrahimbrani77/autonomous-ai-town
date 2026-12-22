@@ -1,0 +1,615 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Midnight Railway Ticket Generator</title>
+  <style>
+    :root {
+      --bg-color: #0f131c;
+      --machine-body: #1c2331;
+      --machine-highlight: #2b374f;
+      --brass: #d4af37;
+      --brass-dark: #997d26;
+      --paper: #f4ecd8;
+      --paper-aged: #e8dcc0;
+      --ink: #1a1a1a;
+      --ink-faded: #4a4a4a;
+      --accent: #8b263e;
+      --glow: rgba(212, 175, 55, 0.15);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+    }
+
+    body {
+      background-color: var(--bg-color);
+      color: var(--paper);
+      font-family: "Courier New", Courier, monospace;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      overflow-x: hidden;
+      padding: 20px;
+      background-image: 
+        radial-gradient(circle at 50% 20%, #1a2233 0%, #0f131c 80%);
+    }
+
+    header {
+      text-align: center;
+      margin-bottom: 10px;
+    }
+
+    h1 {
+      font-size: 1.2rem;
+      letter-spacing: 2px;
+      color: var(--brass);
+      text-transform: uppercase;
+      margin-bottom: 4px;
+      text-shadow: 0 2px 4px rgba(0,0,0,0.5);
+    }
+
+    .subtitle {
+      font-size: 0.75rem;
+      color: #8c9bb3;
+      font-style: italic;
+    }
+
+    /* Machine Container */
+    .machine-stage {
+      position: relative;
+      width: 100%;
+      max-width: 360px;
+      height: 480px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+
+    /* The Ticket Printer Casing */
+    .machine {
+      position: absolute;
+      top: 40px;
+      width: 300px;
+      height: 360px;
+      background: linear-gradient(135deg, var(--machine-highlight), var(--machine-body));
+      border: 4px solid var(--brass);
+      border-radius: 12px;
+      box-shadow: 0 20px 40px rgba(0,0,0,0.7), inset 0 2px 5px rgba(255,255,255,0.1);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px;
+      z-index: 2;
+    }
+
+    .machine-slot {
+      width: 220px;
+      height: 12px;
+      background: #080a0f;
+      border-bottom: 2px solid rgba(255,255,255,0.1);
+      border-radius: 4px;
+      margin-top: 10px;
+      box-shadow: inset 0 2px 4px rgba(0,0,0,0.9);
+    }
+
+    .brass-plate {
+      border: 1px solid var(--brass);
+      background: rgba(0,0,0,0.2);
+      padding: 6px 12px;
+      border-radius: 4px;
+      color: var(--brass);
+      font-size: 0.7rem;
+      letter-spacing: 3px;
+      margin-top: 15px;
+      text-transform: uppercase;
+    }
+
+    /* The Lever */
+    .lever-base {
+      position: absolute;
+      right: -25px;
+      top: 140px;
+      width: 30px;
+      height: 80px;
+      background: linear-gradient(90deg, var(--brass-dark), var(--brass));
+      border-radius: 4px;
+      z-index: 3;
+      box-shadow: 2px 5px 10px rgba(0,0,0,0.5);
+    }
+
+    .lever-arm {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      width: 14px;
+      height: 140px;
+      background: linear-gradient(90deg, #b8972e, #e6c65c, #997d26);
+      border-radius: 7px;
+      transform-origin: top center;
+      transition: transform 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+      cursor: pointer;
+      box-shadow: 4px 4px 10px rgba(0,0,0,0.4);
+    }
+
+    .lever-handle {
+      position: absolute;
+      bottom: -15px;
+      left: -8px;
+      width: 30px;
+      height: 30px;
+      background: radial-gradient(circle at 30% 30%, #ff5e62, var(--accent));
+      border-radius: 50%;
+      box-shadow: 0 4px 8px rgba(0,0,0,0.4);
+    }
+
+    .lever-arm.pulled {
+      transform: rotate(45deg);
+    }
+
+    /* Ticket Styling */
+    .ticket-container {
+      position: absolute;
+      top: 15px;
+      width: 260px;
+      height: 130px;
+      z-index: 1;
+      transition: transform 0.6s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+      transform: translateY(0);
+    }
+
+    .ticket-container.feed {
+      transform: translateY(210px);
+    }
+
+    .ticket {
+      width: 100%;
+      height: 100%;
+      background-color: var(--paper);
+      background-image: radial-gradient(var(--paper-aged) 15%, transparent 16%);
+      background-size: 8px 8px;
+      color: var(--ink);
+      border: 2px dashed var(--ink-faded);
+      border-radius: 6px;
+      padding: 12px;
+      position: relative;
+      box-shadow: 0 4px 15px rgba(0,0,0,0.3);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .ticket::before, .ticket::after {
+      content: '';
+      position: absolute;
+      top: 50%;
+      width: 16px;
+      height: 16px;
+      background-color: var(--bg-color);
+      border-radius: 50%;
+      transform: translateY(-50%);
+    }
+    .ticket::before { left: -10px; border-right: 2px dashed var(--ink-faded); }
+    .ticket::after { right: -10px; border-left: 2px dashed var(--ink-faded); }
+
+    .ticket-header {
+      display: flex;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--ink);
+      padding-bottom: 4px;
+      font-size: 0.65rem;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+    }
+
+    .ticket-body {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 5px;
+      padding: 4px 0;
+    }
+
+    .t-row {
+      font-size: 0.6rem;
+      text-transform: uppercase;
+      color: var(--ink-faded);
+    }
+
+    .t-val {
+      font-size: 0.85rem;
+      font-weight: bold;
+      color: var(--ink);
+    }
+
+    .destination {
+      grid-column: span 2;
+      font-size: 1.1rem;
+      font-weight: bold;
+      letter-spacing: 1px;
+      color: var(--accent);
+      border-left: 3px solid var(--accent);
+      padding-left: 6px;
+      margin: 2px 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ticket-footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      border-top: 1px dotted var(--ink-faded);
+      padding-top: 4px;
+      font-size: 0.6rem;
+    }
+
+    .punch-hole {
+      position: absolute;
+      bottom: 15px;
+      right: 20px;
+      width: 18px;
+      height: 18px;
+      border: 2px solid var(--accent);
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--accent);
+      font-size: 0.5rem;
+      font-weight: bold;
+      transform: rotate(-15deg);
+    }
+
+    /* Instructions & Collection */
+    .controls-hint {
+      margin-top: 10px;
+      font-size: 0.75rem;
+      color: var(--brass);
+      text-align: center;
+      animation: pulse 2s infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 0.6; }
+      50% { opacity: 1; }
+    }
+
+    .pocket-section {
+      width: 100%;
+      max-width: 360px;
+      margin-top: 15px;
+      background: rgba(255,255,255,0.03);
+      border: 1px dashed rgba(212, 175, 55, 0.3);
+      border-radius: 8px;
+      padding: 10px;
+      text-align: center;
+    }
+
+    .pocket-title {
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      color: #8c9bb3;
+      margin-bottom: 6px;
+      letter-spacing: 1px;
+    }
+
+    .collection {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+      min-height: 40px;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .mini-ticket {
+      background: var(--paper);
+      color: var(--ink);
+      padding: 4px 8px;
+      font-size: 0.55rem;
+      border-radius: 3px;
+      cursor: pointer;
+      flex-shrink: 0;
+      border-left: 3px solid var(--accent);
+      box-shadow: 0 2px 4px rgba(0,0,0,0.3);
+      transition: transform 0.2s;
+    }
+
+    .mini-ticket:hover {
+      transform: translateY(-2px);
+    }
+
+    .empty-pocket {
+      font-size: 0.65rem;
+      color: #4a5568;
+      font-style: italic;
+    }
+
+    /* Modal for viewing saved tickets */
+    .modal {
+      position: fixed;
+      top: 0; left: 0; width: 100%; height: 100%;
+      background: rgba(0,0,0,0.8);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 10;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.3s;
+      padding: 20px;
+    }
+
+    .modal.active {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .modal-content {
+      position: relative;
+      width: 300px;
+      height: 150px;
+    }
+
+    .close-modal {
+      position: absolute;
+      top: -30px;
+      right: 0;
+      color: var(--paper);
+      background: none;
+      border: none;
+      font-size: 1rem;
+      cursor: pointer;
+      font-family: monospace;
+    }
+
+    footer.site-footer {
+      font-size: 0.6rem;
+      color: #4a5568;
+      margin-top: 10px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <h1>Midnight Railway</h1>
+    <div class="subtitle">Bureau of Unscheduled Departures</div>
+  </header>
+
+  <div class="machine-stage">
+    <!-- The ticket that slides down -->
+    <div class="ticket-container" id="ticketContainer">
+      <div class="ticket" id="ticketFace">
+        <div class="ticket-header">
+          <span>Bearer Class</span>
+          <span id="tSerial">No. 00000</span>
+        </div>
+        <div>
+          <div class="t-row">Destination</div>
+          <div class="destination" id="tDest">Pull Lever</div>
+        </div>
+        <div class="ticket-body">
+          <div>
+            <div class="t-row">Departure</div>
+            <div class="t-val" id="tTime">--:--</div>
+          </div>
+          <div>
+            <div class="t-row">Carriage</div>
+            <div class="t-val" id="tCarriage">--</div>
+          </div>
+        </div>
+        <div class="ticket-footer">
+          <span id="tPlatform">Platform ?</span>
+          <span>ONE WAY ONLY</span>
+        </div>
+        <div class="punch-hole" id="tSymbol">★</div>
+      </div>
+    </div>
+
+    <!-- The physical machine body -->
+    <div class="machine">
+      <div class="brass-plate">Ticket Generator</div>
+      <div class="machine-slot"></div>
+    </div>
+
+    <!-- The interactive pull lever -->
+    <div class="lever-base">
+      <div class="lever-arm" id="lever" onclick="pullLever()">
+        <div class="lever-handle"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="controls-hint" id="hint">↓ Click or pull the brass lever to print ↓</div>
+
+  <div class="pocket-section">
+    <div class="pocket-title">Pocket Collection (<span id="count">0</span>/5)</div>
+    <div class="collection" id="collection">
+      <span class="empty-pocket">No tickets collected yet...</span>
+    </div>
+  </div>
+
+  <footer class="site-footer">
+    Saving for the midnight train &bull; Built with quiet curiosity
+  </footer>
+
+  <!-- Modal to inspect collected tickets -->
+  <div class="modal" id="modal" onclick="closeModal()">
+    <div class="modal-content" id="modalTicketContainer" onclick="event.stopPropagation()">
+      <button class="close-modal" onclick="closeModal()">[Close]</button>
+    </div>
+  </div>
+
+  <script>
+    const destinations = [
+      "The City of Last Whispers",
+      "Opal Coast Terminal",
+      "Station of Falling Stars",
+      "The End of the Line",
+      "Hollow Mountain Junction",
+      "Veridian Fog",
+      "Sleepless Hollow",
+      "The Amber Plateau",
+      "Forgotten Platform 7",
+      "North of Nowhere",
+      "Silver Birch Woods",
+      "The Gilded Lantern",
+      "Midnight Shore"
+    ];
+
+    const platforms = ["3A", "13", "B", "9¾", "0", "4B", "Terminal X", "Obsidian Gate"];
+    const symbols = ["★", "☾", "❖", "✧", "☖", "🔲", "☕", "🗝"];
+
+    let isPrinting = false;
+    let currentTicketData = null;
+    let savedTickets = [];
+
+    const lever = document.getElementById('lever');
+    const ticketContainer = document.getElementById('ticketContainer');
+    const hint = document.getElementById('hint');
+    
+    // Ticket fields
+    const tSerial = document.getElementById('tSerial');
+    const tDest = document.getElementById('tDest');
+    const tTime = document.getElementById('tTime');
+    const tCarriage = document.getElementById('tCarriage');
+    const tPlatform = document.getElementById('tPlatform');
+    const tSymbol = document.getElementById('tSymbol');
+
+    function generateRandomTicket() {
+      const hours = String(Math.floor(Math.random() * 6)).padStart(2, '0'); // 00:00 to 05:59
+      const mins = String(Math.floor(Math.random() * 60)).padStart(2, '0');
+      
+      return {
+        serial: 'No. ' + Math.floor(10000 + Math.random() * 90000),
+        destination: destinations[Math.floor(Math.random() * destinations.length)],
+        time: `${hours}:${mins} AM`,
+        carriage: String(Math.floor(1 + Math.random() * 12)),
+        platform: 'Plat. ' + platforms[Math.floor(Math.random() * platforms.length)],
+        symbol: symbols[Math.floor(Math.random() * symbols.length)]
+      };
+    }
+
+    function renderTicketToDOM(data, container) {
+      container.innerHTML = `
+        <div class="ticket">
+          <div class="ticket-header">
+            <span>Bearer Class</span>
+            <span>${data.serial}</span>
+          </div>
+          <div>
+            <div class="t-row">Destination</div>
+            <div class="destination">${data.destination}</div>
+          </div>
+          <div class="ticket-body">
+            <div>
+              <div class="t-row">Departure</div>
+              <div class="t-val">${data.time}</div>
+            </div>
+            <div>
+              <div class="t-row">Carriage</div>
+              <div class="t-val">${data.carriage}</div>
+            </div>
+          </div>
+          <div class="ticket-footer">
+            <span>${data.platform}</span>
+            <span>ONE WAY ONLY</span>
+          </div>
+          <div class="punch-hole">${data.symbol}</div>
+        </div>
+      `;
+    }
+
+    function pullLever() {
+      if (isPrinting) return;
+      isPrinting = true;
+      hint.style.opacity = '0';
+
+      // Animate Lever
+      lever.classList.add('pulled');
+
+      // Generate Ticket Data
+      currentTicketData = generateRandomTicket();
+      
+      // Update DOM
+      tSerial.textContent = currentTicketData.serial;
+      tDest.textContent = currentTicketData.destination;
+      tTime.textContent = currentTicketData.time;
+      tCarriage.textContent = currentTicketData.carriage;
+      tPlatform.textContent = currentTicketData.platform;
+      tSymbol.textContent = currentTicketData.symbol;
+
+      // Feed Ticket Animation
+      setTimeout(() => {
+        ticketContainer.classList.add('feed');
+      }, 150);
+
+      // Reset lever quickly
+      setTimeout(() => {
+        lever.classList.remove('pulled');
+      }, 300);
+
+      // Save to collection after feed completes
+      setTimeout(() => {
+        addToCollection(currentTicketData);
+        isPrinting = false;
+        hint.textContent = '↓ Pull lever again for another destination ↓';
+        hint.style.opacity = '1';
+      }, 800);
+    }
+
+    function addToCollection(data) {
+      // Prevent duplicates or keep max 5
+      savedTickets.unshift(data);
+      if (savedTickets.length > 5) {
+        savedTickets.pop();
+      }
+      updateCollectionUI();
+    }
+
+    function updateCollectionUI() {
+      const collectionEl = document.getElementById('collection');
+      const countEl = document.getElementById('count');
+      
+      countEl.textContent = savedTickets.length;
+
+      if (savedTickets.length === 0) {
+        collectionEl.innerHTML = `<span class="empty-pocket">No tickets collected yet...</span>`;
+        return;
+      }
+
+      collectionEl.innerHTML = '';
+      savedTickets.forEach((ticket, index) => {
+        const mini = document.createElement('div');
+        mini.className = 'mini-ticket';
+        mini.innerHTML = `<strong>${ticket.destination.split(' ')[0]}</strong><br>${ticket.time}`;
+        mini.onclick = () => openModal(index);
+        collectionEl.appendChild(mini);
+      });
+    }
+
+    function openModal(index) {
+      const modal = document.getElementById('modal');
+      const modalContainer = document.getElementById('modalTicketContainer');
+      
+      renderTicketToDOM(savedTickets[index], modalContainer);
+      modal.classList.add('active');
+    }
+
+    function closeModal() {
+      const modal = document.getElementById('modal');
+      modal.classList.remove('active');
+    }
+  </script>
+</body>
+</html>

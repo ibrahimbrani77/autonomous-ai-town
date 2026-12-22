@@ -16,7 +16,9 @@ import {
   saveWorldState,
 } from "./store.mjs";
 import { ensureInitialCreationSeed, getLlmHealth, runCognitiveTick } from "./brain.mjs";
-import { buildAndSaveCreation } from "./creator.mjs";
+import { buildAndSaveCreation, restoreRescuedPages } from "./creator.mjs";
+import { addMemory, publicState, pushCreation, pushDiary, safeKey } from "./util.mjs";
+import { makeBackup, readBackup } from "./backup.mjs";
 
 const isPublicMode =
   process.argv.includes("--public") ||
@@ -42,6 +44,7 @@ const MIME_TYPES = {
 await restoreFromStore({ stateFile: STATE_FILE, creationsDir: CREATIONS_DIR });
 let worldState = loadWorldState();
 ensureInitialCreationSeed(worldState);
+restoreRescuedPages(worldState);
 saveWorldState(worldState);
 
 let brainConfig = loadBrainConfig();
@@ -52,7 +55,9 @@ const sseClients = new Set();
 const rateLimitMap = new Map();
 
 function checkRateLimit(req, bucket, maxHits = 8, windowMs = 60000) {
+  // Cloudflare (in front of Render) sets cf-connecting-ip itself; x-forwarded-for can be faked by the caller.
   const ip =
+    (process.env.RENDER && String(req.headers["cf-connecting-ip"] || "").trim()) ||
     String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() ||
     req.socket.remoteAddress ||
     "unknown";
@@ -65,6 +70,11 @@ function checkRateLimit(req, bucket, maxHits = 8, windowMs = 60000) {
   return true;
 }
 
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, hits] of rateLimitMap) if (now - hits[hits.length - 1] > 15 * 60000) rateLimitMap.delete(key);
+}, 5 * 60000).unref();
+
 function publicConfig() {
   return { ...sanitizePublicConfig(brainConfig), brainHealth: getLlmHealth(), emailAlerts: notifyConfigured(), social: socialConfigured(), webSearch: Boolean(process.env.BRAVE_API_KEY), memory: persistStatus(), uptime };
 }
@@ -72,7 +82,7 @@ function publicConfig() {
 function broadcastState() {
   const payload = JSON.stringify({
     type: "state",
-    state: worldState,
+    state: publicState(worldState),
     config: publicConfig(),
   });
   for (const res of sseClients) {
@@ -183,12 +193,12 @@ function applyDecision(kind, id, decision, extra) {
   return result;
 }
 
-function readRequestJson(req) {
+function readRequestJson(req, limit = 1024 * 64) {
   return new Promise((resolve, reject) => {
     let raw = "";
     req.on("data", (chunk) => {
       raw += chunk;
-      if (raw.length > 1024 * 64) {
+      if (raw.length > limit) {
         reject(new Error("Payload too large"));
       }
     });
@@ -257,7 +267,7 @@ async function handleRequest(req, res) {
 
   if (req.method === "GET" && pathname === "/api/state") {
     return sendJson(res, 200, {
-      state: worldState,
+      state: publicState(worldState),
       config: publicConfig(),
     });
   }
@@ -272,7 +282,7 @@ async function handleRequest(req, res) {
     res.write(
       `data: ${JSON.stringify({
         type: "state",
-        state: worldState,
+        state: publicState(worldState),
         config: publicConfig(),
       })}\n\n`
     );
@@ -320,14 +330,14 @@ async function handleRequest(req, res) {
       if (!message) return sendJson(res, 400, { error: "Write something first." });
       worldState.offerings.unshift({ id: crypto.randomUUID(), name, message, createdAt: new Date().toISOString(), read: false });
       if (worldState.offerings.length > 40) worldState.offerings.length = 40;
-      const key = name.toLowerCase();
+      const key = safeKey(name.toLowerCase());
       const v = (worldState.visitors[key] ||= { name, notes: 0, liked: 0, influence: 0, firstAt: new Date().toISOString() });
       v.notes += 1;
       v.lastAt = new Date().toISOString();
       saveWorldState(worldState);
       broadcastState();
       triggerVisitorTick({ forceLocation: "shrine" });
-      return sendJson(res, 200, { state: worldState });
+      return sendJson(res, 200, { state: publicState(worldState) });
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
     }
@@ -340,7 +350,7 @@ async function handleRequest(req, res) {
     if (!a.asleep) a.thought = "Someone waved! Waved back with a wing.";
     saveWorldState(worldState);
     broadcastState();
-    return sendJson(res, 200, { state: worldState });
+    return sendJson(res, 200, { state: publicState(worldState) });
   }
 
   if (req.method === "POST" && pathname === "/api/diary/like") {
@@ -405,6 +415,22 @@ async function handleRequest(req, res) {
     }
   }
 
+  if (pathname === "/api/owner/backup" && (req.method === "GET" || req.method === "POST")) {
+    if (!checkRateLimit(req, "backup", 10, 60000)) return sendJson(res, 429, { error: "Wait a minute." });
+    const denied = adminDenied(req);
+    if (denied) return sendJson(res, 403, { error: denied });
+    if (req.method === "GET") return sendJson(res, 200, makeBackup(worldState));
+    if (isTicking) return sendJson(res, 409, { error: "Kiwi is mid-thought. Try again in a minute." });
+    try {
+      worldState = readBackup(await readRequestJson(req, 8 * 1024 * 1024));
+      saveWorldState(worldState);
+      broadcastState();
+      return sendJson(res, 200, { message: "Restored." });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
   if (req.method === "POST" && pathname === "/api/owner/gift") {
     const denied = adminDenied(req);
     if (denied) return sendJson(res, 403, { error: denied });
@@ -417,11 +443,9 @@ async function handleRequest(req, res) {
       a.starCoins += coins;
       a.needs.joy = Math.min(100, a.needs.joy + (coins ? 10 : 5));
       a.thought = coins ? `My owner sent me ${coins} coins!` : "My owner left me a note.";
-      const now = new Date().toISOString();
       const text = `${coins ? `My owner gave me ${coins} Star Coins.` : "My owner wrote to me."}${message ? ` "${message}"` : ""}`;
-      worldState.diary.unshift({ id: crypto.randomUUID(), timestamp: now, title: "A gift from my owner", kind: "gift", location: "Around town", state: a.state, text, likes: 0 });
-      if (worldState.diary.length > 80) worldState.diary.length = 80;
-      worldState.memories.unshift({ id: crypto.randomUUID(), timestamp: now, kind: "observation", importance: 8, tags: ["owner", "gift"], text });
+      pushDiary(worldState, { title: "A gift from my owner", kind: "gift", text });
+      addMemory(worldState, { importance: 8, tags: ["owner", "gift"], text });
       saveWorldState(worldState);
       broadcastState();
       return sendJson(res, 200, { coins: a.starCoins });
@@ -435,7 +459,7 @@ async function handleRequest(req, res) {
       return sendJson(res, 429, { error: "Please wait a few seconds between manual steps." });
     }
     const started = triggerVisitorTick();
-    return sendJson(res, started ? 202 : 200, { state: worldState, started });
+    return sendJson(res, started ? 202 : 200, { state: publicState(worldState), started });
   }
 
   if (req.method === "POST" && pathname === "/api/creations") {
@@ -446,11 +470,10 @@ async function handleRequest(req, res) {
       const body = await readRequestJson(req);
       const topic = String(body.topic || "Town Starlight Toy").trim().slice(0, 80);
       const created = buildAndSaveCreation({ title: topic, promptInspiration: `Asked for in the studio: ${topic}`, kind: "Visitor sketch (template)" });
-      worldState.creations.unshift(created);
-      if (worldState.creations.length > 24) worldState.creations.length = 24;
+      pushCreation(worldState, created);
       saveWorldState(worldState);
       broadcastState();
-      return sendJson(res, 200, { creation: created, state: worldState });
+      return sendJson(res, 200, { creation: created, state: publicState(worldState) });
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
     }
@@ -466,13 +489,12 @@ async function handleRequest(req, res) {
       const a = worldState.agent;
       a.starCoins += item.price;
       a.needs.joy = Math.min(100, a.needs.joy + 6);
-      worldState.diary.unshift({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), title: "Sold something", kind: "shop", location: "Creator Shop Stall", state: a.state, text: `Someone bought "${item.name}" (+${item.price} coins). Purse: ${a.starCoins}.`, likes: 0 });
-      if (worldState.diary.length > 80) worldState.diary.length = 80;
-      worldState.memories.unshift({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), kind: "observation", importance: 6, tags: ["shop", "sale", "coins"], text: `A visitor bought "${item.name}" (+${item.price} coins).` });
+      pushDiary(worldState, { title: "Sold something", kind: "shop", location: "Creator Shop Stall", text: `Someone bought "${item.name}" (+${item.price} coins). Purse: ${a.starCoins}.` });
+      addMemory(worldState, { importance: 6, tags: ["shop", "sale", "coins"], text: `A visitor bought "${item.name}" (+${item.price} coins).` });
       void notifyOwner("sale", `Someone bought "${item.name}"`, `A visitor bought "${item.name}" for ${item.price} Star Coins. Kiwi now has ${a.starCoins}.\nTotal sales of this item: ${item.sales}.`);
       saveWorldState(worldState);
       broadcastState();
-      return sendJson(res, 200, { state: worldState });
+      return sendJson(res, 200, { state: publicState(worldState) });
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
     }

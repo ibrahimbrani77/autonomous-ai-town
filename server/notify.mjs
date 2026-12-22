@@ -10,6 +10,7 @@ const DAILY_CAP = Number(process.env.NOTIFY_DAILY_CAP) || 25;
 
 // minimum minutes between two emails of the same kind
 const MIN_GAP_MIN = {
+  approval: 0, // needs the owner's decision: never dropped by throttling
   creation: 20,
   idea: 60,
   product: 30,
@@ -36,14 +37,14 @@ export function publicUrl(pathname = "") {
 }
 
 /** Fire-and-forget. Returns true if an email was handed to Resend. */
-export async function notifyOwner(kind, subject, text) {
+export async function notifyOwner(kind, subject, text, attachments) {
   if (!notifyConfigured()) return false;
   const today = new Date().toISOString().slice(0, 10);
   if (today !== day) {
     day = today;
     sentToday = 0;
   }
-  if (sentToday >= DAILY_CAP) return false;
+  if (sentToday >= DAILY_CAP && kind !== "approval") return false;
   const gap = (MIN_GAP_MIN[kind] ?? 30) * 60000;
   if (Date.now() - (lastSent.get(kind) || 0) < gap) return false;
   lastSent.set(kind, Date.now());
@@ -58,6 +59,7 @@ export async function notifyOwner(kind, subject, text) {
         to: [process.env.OWNER_EMAIL],
         subject: `[Kiwi] ${String(subject).slice(0, 120)}`,
         text: `${text}\n\n— Kiwi's town${publicUrl() ? `\n${publicUrl("/")}` : ""}`,
+        ...(attachments ? { attachments } : {}),
       }),
       signal: AbortSignal.timeout(15000),
     });

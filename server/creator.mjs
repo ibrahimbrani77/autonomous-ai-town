@@ -3,6 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { CREATIONS_DIR, ensureDataDirs } from "./store.mjs";
 import { persistCreation } from "./persist.mjs";
+import { pageFile } from "./util.mjs";
 
 const PALETTES = [
   { bg: "#070b16", accent: "#38bdf8", secondary: "#a855f7", label: "Moonlit Cyan" },
@@ -60,6 +61,25 @@ export function buildAndSaveCreation({
     url: `/creations/${filename}`,
     createdAt: new Date().toISOString(),
   };
+}
+
+/** The current source of a page, so the next version can build on it. */
+export function readCreation(creation) {
+  const file = path.join(CREATIONS_DIR, path.basename(pageFile(creation) || "-"));
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+}
+
+/** Finished pages that an old version limit pushed out of storage; put back once. */
+const RESCUED = [{ file: "midnight-railway-ticket-generator-0cc0.html", title: "Midnight Railway Ticket Generator" }];
+export function restoreRescuedPages(state) {
+  for (const { file, title } of RESCUED) {
+    const wanted = state.products.some((p) => pageFile({ url: p.basedOnUrl }) === file);
+    if (!wanted || state.creations.some((c) => pageFile(c) === file)) continue;
+    const source = new URL(`./rescued/${file}`, import.meta.url);
+    if (!fs.existsSync(source)) continue;
+    fs.copyFileSync(source, path.join(CREATIONS_DIR, file));
+    state.creations.push({ id: crypto.randomUUID(), slug: file.replace(".html", ""), title, kind: "Made by Kiwi", inspiration: "Vintage tickets with a clattering split-flap board", url: `/creations/${file}`, createdAt: "2026-12-20T17:10:00.000Z" });
+  }
 }
 
 function generateProceduralMiniSiteHtml(title, inspiration, kind) {

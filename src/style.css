@@ -923,7 +923,9 @@ body {
 .owner-input { width: 100%; box-sizing: border-box; margin-top: 6px; border: 1px solid rgba(255,255,255,.14); background: rgba(15,23,42,.85); color: #f8fafc; border-radius: 8px; padding: 7px 9px; font-size: 12px; }
 .owner-actions { display: flex; gap: 6px; margin-top: 8px; }
 .mini-btn.ghost { background: transparent; color: #fca5a5; border-color: rgba(252,165,165,.35); }
-.owner-gift { display: flex; gap: 6px; margin-top: 10px; }
+.owner-gift, .backup-row { display: flex; gap: 6px; margin-top: 10px; }
+.plan-item { font-size: 13px; line-height: 1.45; margin-top: 6px; color: #e2e8f0; }
+.plan-item.done { color: #94a3b8; }
 .owner-gift input { min-width: 0; flex: 1; border: 1px solid rgba(255,255,255,.14); background: rgba(15,23,42,.85); color: #f8fafc; border-radius: 8px; padding: 6px 8px; font-size: 12px; }
 .owner-gift input[type="number"] { flex: 0 0 72px; }
 .buy-btn { display: inline-block; margin-top: 8px; padding: 6px 12px; text-decoration: none; }

@@ -229,6 +229,11 @@ export class PreviewOverlay {
               <input type="text" maxlength="300" placeholder="A note for Kiwi" data-role="gift-msg" aria-label="Note for Kiwi" />
               <button type="submit" class="mini-btn">Give</button>
             </form>
+            <div class="backup-row">
+              <button type="button" class="mini-btn" data-role="backup-save">Download backup</button>
+              <button type="button" class="mini-btn" data-role="backup-load">Restore backup…</button>
+              <input type="file" accept="application/json,.json" class="hidden" data-role="backup-file" aria-label="Kiwi backup file" />
+            </div>
             <span class="sent-toast hidden" data-role="owner-toast"></span>
           </section>
           <form class="config-form" data-role="config-form">
@@ -351,6 +356,27 @@ export class PreviewOverlay {
       btn.disabled = false;
       showOwner(r.message);
     });
+    const backupFile = this.root.querySelector<HTMLInputElement>('[data-role="backup-file"]')!;
+    this.root.querySelector('[data-role="backup-save"]')!.addEventListener("click", async () => {
+      const res = await fetch("/api/owner/backup", { headers: { "x-admin-token": ownerToken() } });
+      if (!res.ok) return showOwner((await res.json().catch(() => ({}))).error || "Couldn't download the backup.");
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(await res.blob());
+      link.download = `kiwi-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+      showOwner("Backup downloaded.");
+    });
+    this.root.querySelector('[data-role="backup-load"]')!.addEventListener("click", () => backupFile.click());
+    backupFile.addEventListener("change", async () => {
+      const file = backupFile.files?.[0];
+      backupFile.value = "";
+      if (!file || !window.confirm(`Replace Kiwi's current life with "${file.name}"? Anything since that backup is lost.`)) return;
+      const res = await fetch("/api/owner/backup", { method: "POST", headers: { "Content-Type": "application/json", "x-admin-token": ownerToken() }, body: await file.text() });
+      const body = await res.json().catch(() => ({}));
+      showOwner(res.ok ? "Kiwi is back as he was in that backup." : body.error || "Couldn't restore that file.");
+    });
+
     this.root.querySelector<HTMLFormElement>('[data-role="gift"]')!.addEventListener("submit", async (event) => {
       event.preventDefault();
       const coinsEl = this.root.querySelector<HTMLInputElement>('[data-role="gift-coins"]')!;
@@ -817,6 +843,13 @@ export class PreviewOverlay {
         card.append(buy);
       }
       shopSec.append(card);
+    }
+
+    const today = state.agent.today?.items || [];
+    if (today.length) {
+      const planSec = section("Today's plan");
+      planSec.append(el("div", "hint", `Goal: ${state.agent.goal}`));
+      for (const item of today) planSec.append(el("div", item.done ? "plan-item done" : "plan-item", `${item.done ? "✓" : "○"} ${item.text}`));
     }
 
     const threads = state.threads || [];

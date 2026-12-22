@@ -84,6 +84,8 @@ export interface WorldCreationItem {
   inspiration: string;
   url: string;
   createdAt: string;
+  threadId?: string;
+  format?: string;
 }
 
 export interface WorldShopItem {
@@ -109,6 +111,7 @@ export interface WorldState {
     petName: string;
     goal: string;
     plan?: string;
+    today?: { date: string; items: Array<{ text: string; done: boolean }> };
     starCoins: number;
     location: LandmarkId;
     state: string;

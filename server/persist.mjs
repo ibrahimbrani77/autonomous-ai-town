@@ -9,13 +9,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createClient } from "redis";
+import { linkedPages, pageFile } from "./util.mjs";
 
 const STATE_KEY = "kiwi:state";
+const BACKUP_KEY = "kiwi:state:backup";
 const FILES_KEY = "kiwi:creations";
 const DEBOUNCE_MS = 3000;
 
 let client = null;
 let pendingState = null;
+let pagesDir = "";
 let timer = null;
 let lastError = "";
 let lastSavedAt = "";
@@ -57,8 +60,18 @@ async function connect() {
  * Writes the saved state and creation pages back into the local data folder.
  */
 export async function restoreFromStore({ stateFile, creationsDir }) {
+  pagesDir = creationsDir;
   try {
-    client = await connect();
+    for (let i = 1; ; i += 1) {
+      try {
+        client = await connect();
+        break;
+      } catch (err) {
+        if (i >= 4) throw err;
+        console.warn(`[persist] connect attempt ${i} failed: ${err.message}`);
+        await new Promise((r) => setTimeout(r, i * 2000));
+      }
+    }
   } catch (err) {
     lastError = err.message;
     console.warn(`[persist] could not connect, running on local files only: ${err.message}`);
@@ -67,7 +80,14 @@ export async function restoreFromStore({ stateFile, creationsDir }) {
   }
   if (!client) return false;
 
-  const raw = await client.get(STATE_KEY);
+  let raw = await client.get(STATE_KEY);
+  if (raw && !readable(raw)) {
+    console.error("[persist] saved world is unreadable; using the last good backup");
+    raw = await client.get(BACKUP_KEY);
+    if (!readable(raw)) throw new Error("saved world and backup are both unreadable; refusing to overwrite them");
+  } else if (raw) {
+    await client.set(BACKUP_KEY, raw); // last good copy from before this version touches it
+  }
   if (!raw) {
     console.log("[persist] connected; no saved world yet, starting fresh");
     return false;
@@ -85,6 +105,14 @@ export async function restoreFromStore({ stateFile, creationsDir }) {
   return true;
 }
 
+function readable(raw) {
+  try {
+    return Boolean(JSON.parse(raw)?.agent);
+  } catch {
+    return false;
+  }
+}
+
 /** Debounced: many saves per tick become one write a few seconds later. */
 export function persistState(state) {
   if (!client) return;
@@ -100,11 +128,15 @@ async function flush() {
   if (!state || !client?.isReady) return;
   try {
     await client.set(STATE_KEY, JSON.stringify(state));
-    // drop pages no longer listed in the world
-    const keep = new Set((state.creations || []).map((c) => String(c.url || "").split("/").pop()));
-    const stored = await client.hKeys(FILES_KEY);
-    const stale = stored.filter((name) => !keep.has(name));
+    // drop pages no longer listed, and put back any the store has lost
+    const keep = new Set([...(state.creations || []).map(pageFile), ...linkedPages(state)]);
+    const stored = new Set(await client.hKeys(FILES_KEY));
+    const stale = [...stored].filter((name) => !keep.has(name));
     if (stale.length) await client.hDel(FILES_KEY, stale);
+    for (const name of keep) {
+      const file = path.join(pagesDir, name);
+      if (/^[a-z0-9-]+\.html$/.test(name) && !stored.has(name) && fs.existsSync(file)) await client.hSet(FILES_KEY, name, fs.readFileSync(file, "utf8"));
+    }
     lastSavedAt = new Date().toISOString();
     lastError = "";
   } catch (err) {

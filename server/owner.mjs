@@ -8,6 +8,7 @@
 import crypto from "node:crypto";
 import { notifyOwner, publicUrl } from "./notify.mjs";
 import { addPlace } from "./places.mjs";
+import { addMemory, pushDiary } from "./util.mjs";
 
 const LINK_TTL_MS = 7 * 24 * 3600000;
 let ownerSecret = "";
@@ -67,24 +68,8 @@ export function isPending(kind, item) {
   );
 }
 
-function diary(state, title, kind, text) {
-  state.diary.unshift({
-    id: crypto.randomUUID(),
-    timestamp: new Date().toISOString(),
-    title,
-    kind,
-    location: "Around town",
-    state: state.agent.state,
-    text,
-    likes: 0,
-  });
-  if (state.diary.length > 80) state.diary.length = 80;
-}
-
-function memory(state, importance, tags, text) {
-  state.memories.unshift({ id: crypto.randomUUID(), timestamp: new Date().toISOString(), kind: "observation", importance, tags, text });
-  if (state.memories.length > 100) state.memories.length = 100;
-}
+const diary = (state, title, kind, text) => pushDiary(state, { title, kind, text });
+const memory = (state, importance, tags, text) => addMemory(state, { importance, tags, text });
 
 const joy = (state, d) => {
   state.agent.needs.joy = Math.max(0, Math.min(100, state.agent.needs.joy + d));
@@ -136,7 +121,7 @@ export function decide(state, kind, id, decision, { paymentLink = "", note = "",
       Object.assign(item, { status: "approved", paymentLink: link, ownerNote, decidedAt: now });
       diary(state, "A commission is on", "shop", `My owner approved ${item.visitor}'s commission ("${item.request.slice(0, 80)}") at $${item.priceUsd}. Waiting for them to pay.`);
       const paid = reviewLink("commissionpaid", item.id);
-      notifyOwner("product", `Mark paid: ${item.visitor}'s commission`, `When ${item.visitor} has paid $${item.priceUsd} through your link, confirm it here and Kiwi will start making it:\n${paid || "(use the Setup tab)"}\n\nKiwi never sees payments; only your confirmation counts.`);
+      notifyOwner("approval", `Mark paid: ${item.visitor}'s commission`, `When ${item.visitor} has paid $${item.priceUsd} through your link, confirm it here and Kiwi will start making it:\n${paid || "(use the Setup tab)"}\n\nKiwi never sees payments; only your confirmation counts.`);
     } else {
       Object.assign(item, { status: "declined", ownerNote, decidedAt: now });
       diary(state, "Commission declined", "shop", `My owner passed on ${item.visitor}'s commission.${ownerNote ? ` "${ownerNote}"` : ""}`);

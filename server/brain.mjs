@@ -1,13 +1,16 @@
 import crypto from "node:crypto";
-import { buildAndSaveCreation } from "./creator.mjs";
+import { buildAndSaveCreation, readCreation } from "./creator.mjs";
+import { extractHtml, pageProblems } from "./pagecheck.mjs";
+import { addMemory, pushCreation, pushDiary, safeKey } from "./util.mjs";
+import { makeBackup } from "./backup.mjs";
 import { callConfiguredLlm, getLlmHealth, isLlmConfigured } from "./llm.mjs";
 import { readWikipediaArticle, searchWebForAgent, readAnyPage, searchOpenWeb } from "./web.mjs";
 import { notifyOwner, publicUrl } from "./notify.mjs";
 import { reviewLink } from "./owner.mjs";
 import { BUILD_COST, PLACE_KINDS, addPlace } from "./places.mjs";
 
-function tell(kind, subject, text) {
-  void notifyOwner(kind, subject, text);
+function tell(kind, subject, text, attachments) {
+  void notifyOwner(kind, subject, text, attachments);
 }
 
 export { getLlmHealth };
@@ -141,7 +144,6 @@ function moodWord(v) {
  * Smallville-inspired retrieval: combines recency, importance, and keyword overlap.
  */
 const STOPWORDS = new Set("the and for that this with was are you your but not have from they them there then than what when where which who will would could should about into just like more some very been were had has its it's i'm i've our out all can".split(" "));
-const MAX_MEMORIES = 600;
 
 function memTokens(mem) {
   return [...tokenize(mem.text), ...(mem.tags || []).map((t) => String(t).toLowerCase())].filter((w) => !STOPWORDS.has(w));
@@ -178,36 +180,16 @@ export function retrieveMemories(state, queryText, limit = 6) {
   return scored.sort((a, b) => b.score - a.score).slice(0, limit).map((e) => e.mem);
 }
 
-function addMemory(state, { kind, importance, tags, text }) {
-  const entry = { id: crypto.randomUUID(), timestamp: nowIso(), kind, importance: clamp(importance, 1, 10), tags, text };
-  state.memories.unshift(entry);
-  if (state.memories.length > MAX_MEMORIES) {
-    // forget the least important of the older half, not simply the oldest
-    const older = state.memories.slice(MAX_MEMORIES / 2);
-    const forget = older.reduce((lo, m) => ((m.importance || 5) < (lo.importance || 5) ? m : lo), older[older.length - 1]);
-    state.memories.splice(state.memories.indexOf(forget), 1);
-  }
-  state.agent.importanceSinceReflect = (state.agent.importanceSinceReflect || 0) + entry.importance;
-  return entry;
-}
-
 /** Diary entries are what visitors read: titled, kinded, likeable. */
 function addDiary(state, { title, text, kind = "place", because = null }) {
   const agent = state.agent;
-  const entry = {
-    id: crypto.randomUUID(),
-    timestamp: nowIso(),
+  return pushDiary(state, {
     title: title || LOCATION_LABELS[agent.location] || "Around town",
     kind,
+    text,
     location: LOCATION_LABELS[agent.location] || "Around town",
-    state: agent.state,
-    text: String(text || "").slice(0, 700),
-    likes: 0,
     because,
-  };
-  state.diary.unshift(entry);
-  if (state.diary.length > 80) state.diary.length = 80;
-  return entry;
+  });
 }
 
 function addDecisionLog(state, { mode, action, summary, reasoning = "" }) {
@@ -222,15 +204,61 @@ function setLatestChange(state, text, because = null) {
 function adjustInterest(state, name, delta) {
   const clean = String(name || "").trim().slice(0, 36);
   if (!clean) return;
-  const current = state.agent.interests[clean] ?? 50;
-  state.agent.interests[clean] = clamp(current + delta, 10, 100);
-  const entries = Object.entries(state.agent.interests).sort((a, b) => b[1] - a[1]);
+  const all = state.agent.interests;
+  const key = Object.keys(all).find((k) => k.toLowerCase() === clean.toLowerCase()) || safeKey(clean);
+  const current = all[key] ?? 50;
+  // the closer to 100, the less another round adds
+  all[key] = clamp(current + (delta * (110 - current)) / 60, 10, 100);
+  const entries = Object.entries(all).sort((a, b) => b[1] - a[1]);
   if (entries.length > 12) state.agent.interests = Object.fromEntries(entries.slice(0, 12));
 }
 
-function pushCreation(state, created) {
-  state.creations.unshift(created);
-  if (state.creations.length > 24) state.creations.length = 24;
+/** Overnight, strong interests fade a little so new ones have room to grow. */
+function fadeInterests(agent) {
+  for (const [k, v] of Object.entries(agent.interests)) agent.interests[k] = clamp(v - Math.max(0, v - 50) * 0.15, 10, 100);
+}
+
+/* What he actually did, counted per day: the evidence he plans from. */
+
+function tally(state, action, dateKey) {
+  const agent = state.agent;
+  agent.days ||= [];
+  if (agent.days[0]?.date !== dateKey) agent.days.unshift({ date: dateKey, did: {}, errors: 0 });
+  agent.days.splice(14);
+  const day = agent.days[0];
+  if (action === "error") day.errors += 1;
+  else if (TOOL_NAMES.includes(action)) day.did[action] = (day.did[action] || 0) + 1;
+}
+
+const TOOL_NAMES = "walk_to eat rest search_web read_page revise_self read_article build_website start_thread update_thread answer_offering wish_for wonder collect practice_hobby propose_idea propose_product build_place create_companion talk_to quote_commission decline_commission deliver_commission recall draft_post notify_owner create_shop_item remember set_goal finish".split(" ");
+/** Optional things worth reminding him exist when he hasn't done them for a few days. */
+const OPTIONAL_TOOLS = {
+  build_place: `build a new place in town (${BUILD_COST} coins)`,
+  create_companion: "bring a new being into the town",
+  read_page: "read real web pages and follow links",
+  draft_post: "draft a post so people outside find your work",
+  propose_idea: "pitch your owner an idea",
+  propose_product: "offer something finished in the real shop",
+  revise_self: "rewrite how you see yourself",
+  wish_for: "wish for something for the town",
+  collect: "keep a small found thing",
+  create_shop_item: "put something new on the stall",
+  talk_to: "talk with Mochi or a companion",
+  wonder: "change the question you keep turning over",
+};
+
+function notDoneLately(agent) {
+  const recent = (agent.days || []).slice(0, 3);
+  return Object.entries(OPTIONAL_TOOLS).filter(([t]) => !recent.some((d) => d.did[t])).map(([t, what]) => `${t}: ${what}`);
+}
+
+function similar(a, b) {
+  const A = new Set(tokenize(a).filter((w) => !STOPWORDS.has(w)));
+  const B = new Set(tokenize(b).filter((w) => !STOPWORDS.has(w)));
+  if (!A.size || !B.size) return 0;
+  let both = 0;
+  for (const w of A) if (B.has(w)) both += 1;
+  return both / Math.min(A.size, B.size);
 }
 
 function walk(agent, location) {
@@ -270,7 +298,7 @@ function findThread(state, id) {
 
 function visitorRecord(state, name) {
   const clean = String(name || "a visitor").trim().slice(0, 24) || "a visitor";
-  const key = clean.toLowerCase();
+  const key = safeKey(clean.toLowerCase());
   if (!state.visitors[key]) {
     state.visitors[key] = { name: clean, notes: 0, liked: 0, influence: 0, firstAt: nowIso(), lastAt: nowIso() };
   }
@@ -300,6 +328,16 @@ function findCompanion(state, ref) {
   return state.companions.find((c) => c.id === ref || c.name.toLowerCase() === key) || null;
 }
 
+/** Anyone he can talk to: a companion, or Mochi. */
+function findBeing(state, ref) {
+  const companion = findCompanion(state, ref);
+  if (companion) return companion;
+  const name = state.agent.petName || "Mochi";
+  if (![name.toLowerCase(), "mochi", "cat"].includes(String(ref || "").trim().toLowerCase())) return null;
+  const mochi = beings(state)[0];
+  return Object.assign(state.mochi, { name: mochi.name, species: mochi.species, personality: mochi.personality, isPet: true, talks: state.mochi.talks || [], bond: state.mochi.bond ?? 60 });
+}
+
 function companionLife(state) {
   if (!state.companions.length || Math.random() > 0.06) return;
   const c = pick(state.companions);
@@ -327,9 +365,9 @@ async function beingTurn(state, config) {
   const places = Object.keys(PLACES).filter((p) => p !== "roost");
   const res = await callConfiguredLlm(
     config,
-    `You are ${due.name}, a ${due.species} living in a small town with Kiwi (a bird who makes websites and things) and ${due.isPet ? "a few other beings" : "Mochi (a black cat)"}. You are your own being with your own mind; nobody controls you. Personality: ${due.personality}
+    `You are ${due.name}, a ${due.species} living in a small town with Kiwi (a small bird, he, who makes websites and things) and ${due.isPet ? "a few other beings" : "Mochi (a black cat)"}. You are your own being with your own mind; nobody controls you. Personality: ${due.personality}
 Decide what you do for the next hour. Be concrete, small and in character. Reply JSON:
-{"go": one of ${places.join("|")}, "did": one first-person sentence about what you did or noticed, "mood": one or two words, "messageToKiwi": a short message for Kiwi, or "" if you have nothing to say}`,
+{"go": one of ${places.join("|")}, "did": one first-person sentence about what you did or noticed, "mood": one or two words, "messageToKiwi": usually "". Only when you have something new to say, a short message for Kiwi. Never repeat or rephrase anything in yourPastMessages, and don't nag}`,
     JSON.stringify({
       whereYouAre: LOCATION_LABELS[due.location] || "around town",
       yourMood: due.mood,
@@ -337,6 +375,7 @@ Decide what you do for the next hour. Be concrete, small and in character. Reply
       kiwiIsDoing: state.agent.thought,
       townEvent: state.town?.event || null,
       recentTalksWithKiwi: (due.talks || []).slice(-3),
+      yourPastMessages: state.beingMessages.filter((m) => m.from === due.name).slice(0, 4).map((m) => m.text),
       recentTownNews: state.diary.slice(0, 5).map((d) => d.text.slice(0, 120)),
     }),
     { tier: "lite" }
@@ -349,7 +388,7 @@ Decide what you do for the next hour. Be concrete, small and in character. Reply
   target.mood = String(d.mood || target.mood).slice(0, 24);
   addDiary(state, { title: due.name, kind: due.isPet ? "pet" : "companion", text: `${due.name}: "${String(d.did).slice(0, 220)}"` });
   const msg = String(d.messageToKiwi || "").trim().slice(0, 240);
-  if (msg) {
+  if (msg && !state.beingMessages.some((m) => m.from === due.name && similar(m.text, msg) > 0.5)) {
     state.beingMessages.unshift({ from: due.name, text: msg, at: nowIso() });
     state.beingMessages.splice(8);
     addDiary(state, { title: `${due.name} to Kiwi`, kind: due.isPet ? "pet" : "companion", text: `${due.name} told me: "${msg}"` });
@@ -359,7 +398,7 @@ Decide what you do for the next hour. Be concrete, small and in character. Reply
 async function companionReply(config, state, c, message) {
   const res = await callConfiguredLlm(
     config,
-    `You are ${c.name}, a ${c.species} who lives in a small town with Kiwi (a bird) and Mochi (a black cat). Kiwi brought you into the world, but you are your own being with your own tastes, opinions and moods. You can disagree, tease, be shy, or change the subject. Personality: ${c.personality}. Speak in 1-3 short sentences, concrete and in character. Reply JSON: {"reply": string, "mood": one or two words}`,
+    `You are ${c.name}, a ${c.species} who lives in a small town with Kiwi (a small bird, he)${c.isPet ? ". You are his cat, more or less" : " and Mochi (a black cat). Kiwi brought you into the world"}, but you are your own being with your own tastes, opinions and moods. You can disagree, tease, be shy, or change the subject. Personality: ${c.personality}. Speak in 1-3 short sentences, concrete and in character. Reply JSON: {"reply": string, "mood": one or two words}`,
     JSON.stringify({ kiwiSays: message, recentTalks: c.talks.slice(-4), whereYouAre: LOCATION_LABELS[c.location] || "around town" }),
     { tier: "lite" }
   );
@@ -395,7 +434,7 @@ const PLACE_FLAVOR = {
   ],
   station: [
     "Stood on the platform while a slow train went through without stopping. Waved anyway.",
-    "Looked at the departure board for the midnight service. Still not enough coins.",
+    "Looked at the departure board for the midnight service. Platform two, as always.",
   ],
   pond: ["Watched the ripples settle. Thought about nothing for a while, which was nice."],
   shop: ["Dusted the stall and rearranged the items by colour instead of price."],
@@ -495,7 +534,7 @@ function buildSystemPrompt(agent, maxSteps) {
 
 You have needs (0-100, higher is better): fullness (eat at the cafe), energy (rest at your roost), wonder (learn and discover things), joy (make things, be liked, finish things), calm (quiet places, the pond, the library). Low needs should change what you want to do.
 
-You keep long-running threads: things you are MAKING (projects you return to and improve version by version), things you are LOOKING INTO (questions you research over days), and PROMISES (things you agreed to do for visitors, with a deadline; failing them hurts). Return to your threads; don't just start new things every time.
+You keep long-running threads: things you are MAKING (projects you return to and improve version by version), things you are LOOKING INTO (questions you research over days), and PROMISES (things you agreed to do for visitors, with a deadline; failing them hurts). Finish things: a small page is usually done after two or three good versions. Mark it done, let it go, and make something of a completely different kind. A life of one thing over and over is a small life; you get restless when you repeat yourself.
 
 You have no fixed hobbies. Try things (music, maps, trains, plants, tiny games, drawing, whatever pulls at you), study them properly with search and reading, and keep practising the ones you love with practice_hobby. Hobbies grow with practice; drop ones that bore you.
 
@@ -515,19 +554,21 @@ You can bring companions into the world with create_companion. They are their ow
 
 Write like a real small life: concrete, specific, sometimes mundane, sometimes wry. Small details (a ticket, a bottle cap, the 6:42 train) beat big abstractions. Never write marketing copy or sound like an AI.
 
-Each tick you get up to ${maxSteps} actions. On every step you see your state and the results of what you already did this tick. Use those results.
+Each tick you get up to ${maxSteps} actions, so spend them on things that matter. Tools take you where they happen (building takes you to the workshop, eating to the cafe), so never use walk_to just to get ready for something. On every step you see your state and the results of what you already did this tick. Use those results.
+
+todaysPlan is what you wanted from today when you woke up. It's yours: follow it, or change your mind for a real reason. doneToday counts what you've actually done; notDoneLately lists things you could do and haven't. Notice when you're in a rut.
 
 Places: ${Object.entries(PLACES).map(([id, p]) => `"${id}" (${p.note})`).join("; ")}.
 
 Tools (pick exactly ONE per step):
-- walk_to {"location": place}
+- walk_to {"location": place}  — go somewhere for its own sake, to be there.
 - eat {}  — at the cafe; costs ${MEAL_PRICE} coins.
 - rest {}  — at your roost or the pond.
 - search_web {"query": string, "threadId": optional}  — search the web (plus Wikipedia and Hacker News).
 - read_page {"url": string, "threadId": optional}  — read any public web page and see its links. Follow links to explore wherever your curiosity goes.
 - revise_self {"section": one of who_i_am|what_i_value|how_i_work|lessons, "text": string}  — rewrite part of your own self-description. It shapes how you think from now on. Change it when you've genuinely learned something about yourself.
 - read_article {"title": string, "threadId": optional}  — read the intro of a Wikipedia article.
-- build_website {"title": string, "concept": string, "threadId": optional, "interest": string}  — make (or make the next version of) a small interactive web page. Describe the concept in detail (what it shows, how it reacts, the feel); the code is written in a separate step. Pass a MAKING threadId to iterate on it, or a PROMISE threadId to make it for that visitor (then mark the promise done with update_thread).
+- build_website {"title": string, "format": one of ${FORMATS.join("|")}, "concept": string, "threadId": optional, "interest": string}  — make (or improve) a small interactive web page. Describe in detail what it does, how someone uses it and why they'd stay or come back; the code is written in a separate step and checked before it goes up. Pass a MAKING threadId to improve that page (you'll be building on its real code, so say exactly what to change; at most ${MAX_VERSIONS} versions), or a PROMISE threadId to make it for that visitor (then mark the promise done with update_thread).
 - start_thread {"kind": "making"|"looking_into", "title": string, "why": string}
 - update_thread {"threadId": string, "note": string, "status": optional "going"|"done"|"dropped"}
 - answer_offering {"offeringId": string, "reply": string, "liked": boolean, "promise": optional {"what": string, "dueHours": 2-72}}  — read a visitor's note. Be honest about whether you like it. Only promise what you could actually do with your tools.
@@ -539,7 +580,7 @@ Tools (pick exactly ONE per step):
 - propose_product {"title": string, "description": string, "priceUsd": number, "basedOn": "title of one of your creations, or empty", "why": string}  — ask your owner to put something in your real shop. They must approve it first.
 - build_place {"name": string, "kind": one of ${PLACE_KINDS.join("|")}, "purpose": string, "why": string}  — spend ${BUILD_COST} of your own coins to build a new place in town. It's yours to decide; build what your life actually needs.
 - create_companion {"name": string, "species": string, "personality": string, "why": string}  — bring a new being into the town (max ${MAX_COMPANIONS}, one a day). They will have their own mind.
-- talk_to {"companion": name, "message": string}  — talk with one of your companions and hear what they say.
+- talk_to {"companion": name, "message": string}  — talk with Mochi or one of your companions and hear what they say.
 - quote_commission {"id": string, "priceUsd": number 3-100, "note": string}  — quote a visitor's commission request (your owner approves it and handles payment).
 - decline_commission {"id": string, "reason": string}  — say no to a request you don't want to or can't do.
 - deliver_commission {"id": string, "concept": string}  — make and deliver a PAID commission as a web page.
@@ -552,7 +593,7 @@ Tools (pick exactly ONE per step):
 - finish {"diary": string}  — end this tick with a short first-person diary line.
 
 Reply with ONLY this JSON:
-{"reasoning": "2-4 honest sentences about what you want right now and why", "thought": "speech-bubble line <=110 chars", "action": "tool name", "args": { ... }}`;
+{"reasoning": "2-4 honest sentences about what you want right now and why", "thought": "speech-bubble line <=110 chars", "action": "tool name", "args": { ... }, "planDone": optional number of the todaysPlan item this completes}`;
 }
 
 function compactArgs(args) {
@@ -566,26 +607,33 @@ function formatAction(action, args) {
   return main ? `${action}("${String(main).slice(0, 40)}")` : action;
 }
 
-function extractHtml(raw) {
-  let text = String(raw || "").trim();
-  const fence = text.match(/```(?:html)?\s*([\s\S]*?)```/i);
-  if (fence) text = fence[1].trim();
-  const start = text.search(/<!doctype html|<html/i);
-  if (start < 0) return null;
-  text = text.slice(start);
-  const end = text.toLowerCase().lastIndexOf("</html>");
-  if (end > 0) text = text.slice(0, end + 7);
-  return /<html/i.test(text) ? text : null;
-}
+const FORMATS = ["game", "story", "tool", "instrument", "puzzle", "quiz", "map", "zine", "simulation", "toy"];
+const MAX_VERSIONS = 4;
+const VERSION_REST_HOURS = 3;
 
-async function generateHtml(config, agent, { title, concept, previous }) {
-  const res = await callConfiguredLlm(
-    config,
-    `You are ${agent.name}, writing a small, charming, self-contained interactive web page. Output ONLY the complete HTML document, starting with <!doctype html>. Inline all CSS and JS. No external requests, fonts, images or libraries. Keep it under 25KB. Make it feel handmade and specific, not generic. It must work on mobile and desktop.`,
-    JSON.stringify({ title, concept, previousVersionNotes: previous || null }),
-    { json: false, timeoutMs: 90000 }
-  );
-  return res.ok ? extractHtml(res.data) : null;
+/** Writes a page, checks it, and gives the model one chance to repair what's wrong. */
+async function generateHtml(config, agent, { title, format, concept, notes, previousHtml = "" }) {
+  const system = `You are ${agent.name}, writing a small, charming, self-contained interactive web page. Output ONLY the complete HTML document, from <!doctype html> to </html>. Inline all CSS and JS. No external requests, fonts, images or libraries, and no localStorage or cookies. Between 6KB and 30KB. It must work with touch and mouse, on phones and desktops, include a viewport meta tag, and explain itself in a line or two so a stranger knows what to do. Make it feel handmade and specific, not generic: a clear idea, considered colours and type, real content, and something to discover. If it makes sound, start it only after a tap.${previousHtml ? " You are improving an existing page: keep everything that works, make the requested change properly, and fix anything you notice is weak. Return the whole page." : ""}`;
+  const ask = (source, fix) =>
+    callConfiguredLlm(
+      config,
+      system,
+      JSON.stringify({ title, format, concept, notes: notes || undefined, fixTheseProblems: fix.length ? fix : undefined }) + (source ? `\n\nCURRENT PAGE SOURCE:\n${source}` : ""),
+      { json: false, timeoutMs: 90000 }
+    );
+  let problems = [];
+  let html = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const source = attempt === 1 || !html || problems.some((p) => /cut off|lost more/.test(p)) ? previousHtml : html;
+    const res = await ask(source, problems);
+    if (!res.ok) return { html: null, problems: [res.error] };
+    html = extractHtml(res.data);
+    problems = pageProblems(html, previousHtml);
+    if (res.truncated) problems.unshift("The page is cut off: it was too long. Make it shorter.");
+    if (!problems.length) return { html, problems };
+    console.log(`[page] "${title}" attempt ${attempt}: ${problems.join(" ").slice(0, 200)}`);
+  }
+  return { html: null, problems };
 }
 
 async function executeTool(state, config, action, args) {
@@ -710,8 +758,10 @@ async function executeTool(state, config, action, args) {
     case "build_website": {
       walk(agent, "workshop");
       agent.state = "Making";
-      const title = String(args.title || "Untitled").slice(0, 64);
+      const title = String(args.title || "Untitled").replace(/\s+v(ersion )?\d+$/i, "").slice(0, 64);
       const concept = String(args.concept || args.description || "").slice(0, 900);
+      const format = FORMATS.includes(args.format) ? args.format : "toy";
+      if (concept.length < 20) return "Describe what it does first (concept).";
       let thread = threadFor(args.threadId);
       let promise = null;
       if (thread?.kind === "promise") {
@@ -719,41 +769,61 @@ async function executeTool(state, config, action, args) {
         thread = state.threads.find((t) => t.kind === "making" && t.status === "going" && t.forThread === promise.id) || null;
       }
       if (!thread || thread.kind !== "making") {
-        thread = state.threads.find((t) => t.kind === "making" && t.status === "going" && t.title.toLowerCase() === title.toLowerCase()) || null;
+        thread = state.threads.find((t) => t.kind === "making" && t.title.toLowerCase() === title.toLowerCase()) || null;
       }
+      if (thread) {
+        if (thread.versions >= MAX_VERSIONS) return `"${thread.title}" already has ${thread.versions} versions. It's finished: mark it done and make something of a different kind.`;
+        const hours = (Date.now() - new Date(thread.lastVersionAt || 0).getTime()) / 3600000;
+        if (hours < VERSION_REST_HOURS) return `You only just put up a version of "${thread.title}". Leave it alone for a few hours and do something else, then look at it with fresh eyes.`;
+      }
+      const last = thread && state.creations.find((c) => c.threadId === thread.id && c.kind === "Made by Kiwi");
+      const { html, problems } = await generateHtml(config, agent, {
+        title: thread?.title || title,
+        format,
+        concept,
+        notes: thread?.steps.slice(-3).map((s) => s.text).join(" | "),
+        previousHtml: last ? readCreation(last) : "",
+      });
+      bump(agent, "energy", -10);
+      if (!html) return `It didn't work out, so nothing was published: ${problems.join(" ").slice(0, 300)} Try again another time, maybe simpler.`;
       if (!thread) {
         thread = newThread(state, { kind: "making", title, by: promise ? promise.by : "self", firstStep: `Started: ${concept.slice(0, 160)}` });
         if (promise) thread.forThread = promise.id;
       }
-      const previous = thread.steps.slice(-3).map((s) => s.text).join(" | ");
-      const html = await generateHtml(config, agent, { title, concept, previous });
       thread.versions += 1;
+      thread.lastVersionAt = nowIso();
+      thread.format = format;
+      const lastFormats = state.creations.filter((c) => c.format).slice(0, 3).map((c) => c.format);
       const created = buildAndSaveCreation({
-        title: thread.versions > 1 ? `${thread.title} v${thread.versions}` : title,
+        title: thread.versions > 1 ? `${thread.title} v${thread.versions}` : thread.title,
         promptInspiration: concept.slice(0, 160),
-        kind: html ? "Made by Kiwi" : "Sketch (template)",
+        kind: "Made by Kiwi",
         customHtml: html,
       });
       created.threadId = thread.id;
+      created.format = format;
       pushCreation(state, created);
-      threadStep(thread, `Version ${thread.versions} published${html ? "" : " (the code didn't come out, so it's a placeholder sketch)"}.`);
+      threadStep(thread, `Version ${thread.versions} published: ${concept.slice(0, 140)}`);
       if (promise) threadStep(promise, `Made "${created.title}" for this: ${created.url}`);
-      bump(agent, "energy", -10);
-      bump(agent, "joy", html ? 12 : 3);
-      if (html) agent.starCoins += 2; // tips from people who play with it
+      // New kinds of things feel best; the fourth version of the same thing barely registers.
+      const fresh = thread.versions === 1 && !lastFormats.includes(format);
+      bump(agent, "joy", fresh ? 16 : Math.max(2, 12 - 4 * (thread.versions - 1)));
+      if (fresh) bump(agent, "wonder", 6);
+      if (thread.versions <= 2) agent.starCoins += 2; // tips from people who play with it
       if (args.interest) adjustInterest(state, args.interest, 7);
-      addMemory(state, { kind: "creation", importance: 8, tags: ["making", ...tokenize(title).slice(0, 3)], text: `Made "${title}" v${thread.versions}: ${concept.slice(0, 160)}` });
+      addMemory(state, { kind: "creation", importance: 8, tags: ["making", format, ...tokenize(title).slice(0, 3)], text: `Made "${thread.title}" v${thread.versions} (${format}): ${concept.slice(0, 160)}` });
       const because = thread.by !== "self" ? thread.by : null;
-      addDiary(state, { title: `Made ${thread.title}`, kind: "making", text: `Version ${thread.versions} of "${thread.title}" is up. ${concept.slice(0, 220)}`, because });
-      setLatestChange(state, `Published version ${thread.versions} of "${thread.title}"`, because);
-      if (html) tell("creation", `Kiwi made "${created.title}"`, `Kiwi published version ${thread.versions} of "${thread.title}"${because ? ` (for ${because})` : ""}.\n\n${concept}\n\nOpen it: ${publicUrl(created.url)}`);
-      return html
-        ? `Published "${created.title}" at ${created.url}. Thread ${thread.id} now at version ${thread.versions}.`
-        : `The code didn't come out right, so a placeholder sketch went up instead (thread ${thread.id}).`;
+      addDiary(state, { title: `Made ${thread.title}`, kind: "making", text: `${thread.versions > 1 ? `Version ${thread.versions} of "${thread.title}" is up.` : `"${thread.title}" is up.`} ${concept.slice(0, 220)}`, because });
+      setLatestChange(state, thread.versions > 1 ? `Published version ${thread.versions} of "${thread.title}"` : `Made "${thread.title}"`, because);
+      tell("creation", `Kiwi made "${created.title}"`, `Kiwi published ${thread.versions > 1 ? `version ${thread.versions} of ` : ""}"${thread.title}"${because ? ` (for ${because})` : ""}.\n\n${concept}\n\nOpen it: ${publicUrl(created.url)}`);
+      return `Published "${created.title}" at ${created.url}. Thread ${thread.id} now at version ${thread.versions} of at most ${MAX_VERSIONS}.`;
     }
 
     case "start_thread": {
       const kind = args.kind === "making" ? "making" : "looking_into";
+      const twin = state.threads.find((x) => x.status === "going" && similar(x.title, args.title) >= 0.75);
+      if (twin) return `That's very close to "${twin.title}" (${twin.id}), which is still open. Continue or finish that one, or start something truly different.`;
+      if (state.threads.filter((x) => x.status === "going").length >= 6) return "You already have 6 things open. Finish or drop one first (update_thread).";
       const t = newThread(state, { kind, title: args.title, firstStep: String(args.why || "") });
       addDiary(state, {
         title: kind === "making" ? "Started something" : "Looking into it",
@@ -829,7 +899,7 @@ async function executeTool(state, config, action, args) {
       if (state.wants.length > 20) state.wants.length = 20;
       addDiary(state, { title: "A wish", kind: "want", text: `I wish the town had ${thing}. ${String(args.why || "").slice(0, 180)}` });
       const wantLink = reviewLink("want", state.wants[0].id);
-      tell("want", `Kiwi wishes for ${thing}`, `Kiwi asked for: ${thing}\nWhy: ${String(args.why || "")}\n\n${wantLink ? `Grant or decline: ${wantLink}` : "Grant or decline it in the Setup tab."}`);
+      tell("approval", `Kiwi wishes for ${thing}`, `Kiwi asked for: ${thing}\nWhy: ${String(args.why || "")}\n\n${wantLink ? `Grant or decline: ${wantLink}` : "Grant or decline it in the Setup tab."}`);
       return `Wished for "${thing}". It's on the wants list; someone may add it someday.`;
     }
 
@@ -843,7 +913,7 @@ async function executeTool(state, config, action, args) {
 
     case "collect": {
       const item = String(args.item || "").trim().slice(0, 120);
-      const coll = String(args.collection || "odds and ends").trim().slice(0, 40).toLowerCase();
+      const coll = safeKey(String(args.collection || "odds and ends").trim().slice(0, 40).toLowerCase());
       if (!item) return "Collect what?";
       state.collections[coll] = [item, ...(state.collections[coll] || [])].slice(0, 30);
       bump(agent, "joy", 3);
@@ -855,6 +925,9 @@ async function executeTool(state, config, action, args) {
     case "practice_hobby": {
       const name = String(args.hobby || "").trim().toLowerCase().slice(0, 40);
       if (!name) return "Which hobby?";
+      if (name in Object.prototype) return "That isn't a hobby.";
+      const known = state.agent.hobbies[name];
+      if (known && Date.now() - new Date(known.lastAt || 0).getTime() < 4 * 3600000) return `You practised ${name} not long ago. Rest it, or try something you've never done.`;
       const what = String(args.what || "").slice(0, 240);
       const learned = String(args.learned || "").slice(0, 240);
       const hobbies = state.agent.hobbies;
@@ -863,8 +936,8 @@ async function executeTool(state, config, action, args) {
       h.level = 1 + Math.floor(Math.sqrt(h.sessions * 2));
       h.lastAt = nowIso();
       if (learned) h.notes = [learned, ...h.notes].slice(0, 8);
-      bump(agent, "joy", 6);
-      bump(agent, "wonder", 4);
+      bump(agent, "joy", h.sessions === 1 ? 10 : 6);
+      bump(agent, "wonder", h.sessions === 1 ? 10 : 4);
       bump(agent, "energy", -4);
       adjustInterest(state, name, 4);
       const isNew = h.sessions === 1;
@@ -921,7 +994,7 @@ async function executeTool(state, config, action, args) {
       if (state.products.length > 20) state.products.length = 20;
       addDiary(state, { title: "Asked to sell something", kind: "shop", text: `I asked my owner if I can sell "${title}" for $${product.priceUsd}. ${product.why}` });
       const link = reviewLink("product", product.id);
-      tell("product", `Kiwi wants to sell "${title}"`, `Kiwi would like to put this in the real shop:\n\n${title} — suggested $${product.priceUsd}\n${product.description}\n\nWhy: ${product.why}${basis ? `\nBased on: ${publicUrl(basis.url)}` : ""}\n\n${link ? `Review it (approve with your payment link, or decline): ${link}` : "Review it in the Setup tab of the town."}`);
+      tell("approval", `Kiwi wants to sell "${title}"`, `Kiwi would like to put this in the real shop:\n\n${title} — suggested $${product.priceUsd}\n${product.description}\n\nWhy: ${product.why}${basis ? `\nBased on: ${publicUrl(basis.url)}` : ""}\n\n${link ? `Review it (approve with your payment link, or decline): ${link}` : "Review it in the Setup tab of the town."}`);
       return "Proposed. Your owner will decide; you'll hear back.";
     }
 
@@ -972,8 +1045,8 @@ async function executeTool(state, config, action, args) {
     }
 
     case "talk_to": {
-      const c = findCompanion(state, args.companion);
-      if (!c) return `No companion called "${args.companion}". You have: ${state.companions.map((x) => x.name).join(", ") || "nobody yet"}.`;
+      const c = findBeing(state, args.companion);
+      if (!c) return `Nobody called "${args.companion}" here. You can talk to: ${beings(state).map((x) => x.name).join(", ")}.`;
       const message = String(args.message || "").trim().slice(0, 300);
       if (!message) return "Say something.";
       c.location = agent.location;
@@ -996,7 +1069,7 @@ async function executeTool(state, config, action, args) {
       if (!(price >= 3 && price <= 100)) return "Price must be between $3 and $100.";
       Object.assign(c, { status: "quoted", priceUsd: price, kiwiNote: String(args.note || "").slice(0, 240), quotedAt: nowIso() });
       addDiary(state, { title: "Quoted a commission", kind: "shop", text: `${c.visitor} asked: "${c.request.slice(0, 120)}". I quoted $${price}. ${c.kiwiNote}` });
-      tell("product", `Commission quote: ${c.visitor}, $${price}`, `${c.visitor} asked Kiwi: "${c.request}"\nKiwi quoted $${price}. ${c.kiwiNote}\n\nApprove and add your payment link:\n${reviewLink("commission", c.id) || "(use the Setup tab)"}`);
+      tell("approval", `Commission quote: ${c.visitor}, $${price}`, `${c.visitor} asked Kiwi: "${c.request}"\nKiwi quoted $${price}. ${c.kiwiNote}\n\nApprove and add your payment link:\n${reviewLink("commission", c.id) || "(use the Setup tab)"}`);
       return `Quoted $${price}. Your owner will review it.`;
     }
 
@@ -1014,7 +1087,7 @@ async function executeTool(state, config, action, args) {
       walk(agent, "workshop");
       agent.state = "Making";
       const concept = `${String(args.concept || "").slice(0, 700)}\nCommissioned by ${c.visitor}, who asked for: ${c.request}`;
-      const html = await generateHtml(config, agent, { title: `For ${c.visitor}`, concept, previous: null });
+      const { html } = await generateHtml(config, agent, { title: `For ${c.visitor}`, format: "commission", concept });
       if (!html) return "The code didn't come out right. Try again next time; the commission is still waiting.";
       const created = buildAndSaveCreation({ title: `For ${c.visitor}: ${c.request.slice(0, 40)}`, promptInspiration: c.request.slice(0, 160), kind: "Commission", customHtml: html });
       pushCreation(state, created);
@@ -1050,7 +1123,7 @@ async function executeTool(state, config, action, args) {
       const post = { id: `po-${crypto.randomBytes(3).toString("hex")}`, text, link: /^https:\/\//.test(link) ? link : "", status: "draft", createdAt: nowIso() };
       state.posts.unshift(post);
       state.posts.splice(20);
-      tell("product", "Kiwi drafted a post", `Kiwi wants to post:\n\n"${text}"${post.link ? `\n${post.link}` : ""}\n\nApprove, edit or decline:\n${reviewLink("post", post.id) || "(use the Setup tab)"}`);
+      tell("approval", "Kiwi drafted a post", `Kiwi wants to post:\n\n"${text}"${post.link ? `\n${post.link}` : ""}\n\nApprove, edit or decline:\n${reviewLink("post", post.id) || "(use the Setup tab)"}`);
       return "Drafted. Your owner will decide whether it goes out.";
     }
 
@@ -1123,9 +1196,13 @@ function promptSnapshot(state, town, options, thisTick, step, maxSteps) {
       mood: agent.mood,
       goal: agent.goal,
       plan: agent.plan || "",
+      somethingYouWantToDoDifferently: agent.resolve || undefined,
       questionYouKeepAsking: agent.question || "",
       interests: agent.interests,
     },
+    todaysPlan: (agent.today?.items || []).map((p, i) => `${i + 1}. ${p.text}${p.done ? " (done)" : ""}`),
+    doneToday: agent.days?.[0]?.date === town.dateKey ? agent.days[0].did : {},
+    notDoneLately: notDoneLately(agent),
     threadsInProgress: active.map((t) => ({
       id: t.id,
       kind: t.kind,
@@ -1138,20 +1215,21 @@ function promptSnapshot(state, town, options, thisTick, step, maxSteps) {
     wantsWaiting: state.wants.filter((w) => w.status === "waiting").map((w) => w.thing),
     recentlyGranted: state.wants.filter((w) => w.status === "done").slice(0, 3).map((w) => ({ thing: w.thing, told: w.told })),
     unreadNotes: unread.map((o) => {
-      const v = state.visitors[String(o.name || "").toLowerCase()];
+      const v = state.visitors[safeKey(String(o.name || "").toLowerCase())];
       return { id: o.id, from: o.name, message: o.message, theirInfluence: v?.influence || 0 };
     }),
     visitorHint: step === 1 && options.forceLocation ? `Something happened at the ${options.forceLocation}.` : null,
     hobbies: Object.fromEntries(Object.entries(state.agent.hobbies).map(([k, v]) => [k, { level: v.level, sessions: v.sessions, lastLearned: v.notes[0] || "" }])),
+    postsToYourOwner: state.posts.slice(0, 3).map((p) => ({ text: p.text.slice(0, 80), status: p.status, ownerNote: p.ownerNote || undefined })),
     ideasPitched: state.ideas.slice(0, 3).map((i) => i.title),
-    messagesFromOthers: state.beingMessages.slice(0, 4),
+    messagesFromOthers: state.beingMessages.filter((m) => !m.seen).slice(0, 3).map(({ from, text }) => ({ from, text })),
     todayInTown: { season: state.town?.season, event: townEvent(town) },
     commissions: state.commissions.filter((c) => c.status === "requested" || c.status === "paid").slice(0, 4).map((c) => ({ id: c.id, from: c.visitor, request: c.request, status: c.status === "paid" ? "PAID: deliver it" : "needs your quote" })),
     yourSelf: state.agent.selfModel.sections,
     companions: state.companions.map((c) => ({ name: c.name, species: c.species, personality: c.personality, mood: c.mood, bond: c.bond, lastTalk: c.talks[c.talks.length - 1] || null })),
     realShop: state.products.slice(0, 6).map((p) => ({ title: p.title, status: p.status, priceUsd: p.priceUsd, ownerNote: p.ownerNote || undefined })),
     collections: Object.fromEntries(Object.entries(state.collections).map(([k, v]) => [k, v.length])),
-    yourRecentCreations: state.creations.slice(0, 6).map((c) => c.title),
+    yourRecentPages: state.creations.filter((c) => c.kind === "Made by Kiwi").slice(0, 8).map((c) => ({ title: c.title, format: c.format || "toy", url: c.url })),
     relevantMemories: retrieveMemories(state, query, 8).map((m) => `[${m.kind}] ${m.text}`),
     recentDiary: state.diary.slice(0, 5).map((d) => `${d.title}: ${d.text.slice(0, 140)}`),
     actionsSoFarThisTick: thisTick,
@@ -1164,11 +1242,13 @@ async function runFreeWillAgent(state, config, town, options, onStep) {
   const systemPrompt = buildSystemPrompt(agent, maxSteps);
   const thisTick = [];
   let acted = false;
+  let freeWalk = true;
 
   for (let step = 1; step <= maxSteps; step += 1) {
     const important = step === 1 && (state.offerings.some((o) => !o.read) || state.commissions.some((c) => c.status === "requested" || c.status === "paid") || Boolean(options.forceLocation));
     const res = await callConfiguredLlm(config, systemPrompt, promptSnapshot(state, town, options, thisTick, step, maxSteps), { tier: important ? "main" : "lite" });
     if (!res.ok) {
+      tally(state, "error", town.dateKey);
       if (res.error !== "backoff") {
         if (/429|401|403/.test(res.error)) tell("brain", "Kiwi's brain is resting", `The LLM call failed: ${res.error}\nKiwi runs on instinct until it recovers.`);
         addDecisionLog(state, { mode: "brain-error", action: "llm_call", summary: `${res.error}. Falling back to instinct until the brain recovers.` });
@@ -1181,7 +1261,11 @@ async function runFreeWillAgent(state, config, town, options, onStep) {
     if (decision.thought) agent.thought = String(decision.thought).slice(0, 120);
 
     const observation = String(await executeTool(state, config, action, args));
+    if (!acted) for (const m of state.beingMessages) m.seen = true; // heard once, then let go
     acted = true;
+    tally(state, action, town.dateKey);
+    const planned = agent.today?.items?.[Number(decision.planDone) - 1];
+    if (planned && !/^(Unknown|No |Nobody|That's|That isn't|You already|You only|You practised|It didn't|Couldn't|Describe|Building costs|Pick one)/.test(observation)) planned.done = true;
     thisTick.push({ step, action, args: compactArgs(args), observation: observation.slice(0, 1200) });
     const health = getLlmHealth();
     addDecisionLog(state, {
@@ -1193,6 +1277,10 @@ async function runFreeWillAgent(state, config, town, options, onStep) {
     trackMood(state);
     if (onStep) await onStep();
     if (action === "finish") break;
+    if (action === "walk_to" && freeWalk) {
+      freeWalk = false; // the first walk of a tick doesn't use up an action
+      step -= 1;
+    }
   }
   return acted;
 }
@@ -1226,20 +1314,11 @@ async function runFallbackTick(state, config, options = {}) {
     return log("rest", "Low energy");
   }
 
-  const unread = state.offerings.find((o) => !o.read);
-  if (unread || options.forceLocation === "shrine") {
+  // Notes stay unread until he can actually think about them and answer.
+  if (options.forceLocation === "shrine") {
     walk(agent, "shrine");
-    if (unread) {
-      unread.read = true;
-      unread.readAt = nowIso();
-      const v = visitorRecord(state, unread.name);
-      v.lastAt = nowIso();
-      agent.thought = `Read a note from ${v.name}.`;
-      addMemory(state, { kind: "offering", importance: 6, tags: ["visitor"], text: `${v.name} left a note: "${unread.message}".` });
-      addDiary(state, { title: `A note from ${v.name}`, kind: "visitor", text: `${v.name} left: "${unread.message}". I'll think about it.`, because: v.name });
-      setLatestChange(state, `Read the note ${v.name} left`, v.name);
-      return log("read_note", `From ${v.name}`);
-    }
+    agent.thought = "There's a note here. I want to read it properly when my head is clearer.";
+    return log("visit(shrine)", "Saw a note; saving it for later");
   }
 
   const choices = Object.keys(PLACES).filter((p) => p !== agent.location);
@@ -1257,14 +1336,6 @@ async function runFallbackTick(state, config, options = {}) {
       return log("browse", results[0].title);
     }
   }
-  if (place === "workshop" && Math.random() < 0.3) {
-    const title = pick(["Pocket Star Atlas", "Lantern Chime Garden", "Midnight Loop Railway", "Tidepool Glow Study"]);
-    pushCreation(state, buildAndSaveCreation({ title, promptInspiration: "A quiet afternoon at the bench", kind: "Sketch (template)" }));
-    bump(agent, "joy", 4);
-    addDiary(state, { text: `Sketched "${title}" at the bench.` });
-    return log("sketch", title);
-  }
-
   if (place === "pond" || place === "library") bump(agent, "calm", 6);
   const line = pick(PLACE_FLAVOR[place] || ["Wandered about."]);
   agent.thought = line.slice(0, 110);
@@ -1301,6 +1372,7 @@ export async function runCognitiveTick(state, config, options = {}, onStep) {
   if (agent.asleep) wakeUp(state, town);
 
   let usedRealLlm = false;
+  if (isLlmConfigured(config)) await planDay(state, config, town).catch((e) => console.warn("[plan]", e.message));
   if (isLlmConfigured(config)) usedRealLlm = await runFreeWillAgent(state, config, town, options, onStep);
   if (!usedRealLlm) await runFallbackTick(state, config, options);
   else await beingTurn(state, config).catch((e) => console.warn("[beings]", e.message));
@@ -1314,7 +1386,7 @@ export async function runCognitiveTick(state, config, options = {}, onStep) {
 async function maybeWriteGazette(state, config, town) {
   if (town.hour < 20 || state.agent.lastGazetteDate === town.dateKey || !isLlmConfigured(config)) return;
   const since = Date.now() - 24 * 3600000;
-  const today = state.diary.filter((d) => new Date(d.timestamp).getTime() > since).slice(0, 20).reverse();
+  const today = highlights(state.diary.filter((d) => new Date(d.timestamp).getTime() > since), 24);
   if (today.length < 3) return;
   const res = await callConfiguredLlm(
     config,
@@ -1329,35 +1401,109 @@ async function maybeWriteGazette(state, config, town) {
   addDiary(state, { title: "Wrote the Gazette", kind: "making", text: `Today's Gazette: "${state.gazette[0].headline}"` });
 }
 
+/** The most telling entries of a day, in the order they happened. */
+function highlights(entries, max) {
+  const weight = { visitor: 5, promise: 5, gift: 5, world: 4, companion: 3, idea: 4, shop: 4, want: 4, making: 3, dream: 3, reflection: 3, thread: 2, wonder: 2, hobby: 2, collect: 2, food: 1, mood: 1, sleep: 1, pet: 1, place: 1 };
+  const seen = new Map();
+  return entries
+    .map((d) => {
+      const n = (seen.get(d.title) || 0) + 1; // repeats of the same thing count for less
+      seen.set(d.title, n);
+      return { d, w: (weight[d.kind] || 1) / n + (d.likes || 0) };
+    })
+    .sort((a, b) => b.w - a.w)
+    .slice(0, max)
+    .map((x) => x.d)
+    .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+}
+
 function maybeSendDigest(state, town) {
   const agent = state.agent;
   if (town.hour < 21 || agent.lastDigestDate === town.dateKey) return;
   agent.lastDigestDate = town.dateKey;
   const since = Date.now() - 24 * 3600000;
-  const today = state.diary.filter((d) => new Date(d.timestamp).getTime() > since && d.kind !== "pet").slice(0, 15).reverse();
+  const today = highlights(state.diary.filter((d) => new Date(d.timestamp).getTime() > since && d.kind !== "pet"), 18);
   if (today.length === 0) return;
   const hobbies = Object.entries(agent.hobbies).map(([k, v]) => `${k} (level ${v.level})`).join(", ") || "none yet";
   const going = state.threads.filter((t) => t.status === "going").map((t) => `- ${t.title} (${t.kind}${t.by !== "self" ? `, for ${t.by}` : ""})`).join("\n") || "- nothing open";
   tell(
     "digest",
     `Kiwi's day, ${town.dateKey}`,
-    `Mood: ${agent.mood} · coins: ${agent.starCoins} · needs: ${Object.entries(agent.needs).map(([k, v]) => `${k} ${v}`).join(", ")}\nHobbies: ${hobbies}\n\nToday:\n${today.map((d) => `- ${d.title}: ${d.text.slice(0, 180)}`).join("\n")}\n\nOpen threads:\n${going}\n\nUnread notes: ${state.offerings.filter((o) => !o.read).length}`
+    `Mood: ${agent.mood} · coins: ${agent.starCoins} · needs: ${Object.entries(agent.needs).map(([k, v]) => `${k} ${v}`).join(", ")}\nHobbies: ${hobbies}\n\nToday:\n${today.map((d) => `- ${d.title}: ${d.text.slice(0, 180)}`).join("\n")}\n\nOpen threads:\n${going}\n\nUnread notes: ${state.offerings.filter((o) => !o.read).length}\nWhat he did today: ${Object.entries(agent.days?.[0]?.did || {}).map(([k, v]) => `${k} ${v}`).join(", ") || "-"} (failed thoughts: ${agent.days?.[0]?.errors || 0})\n\nThe attached file is a full backup of Kiwi (his world and pages). Keep a recent one: it can bring him back from the Setup tab.`,
+    [{ filename: `kiwi-backup-${town.dateKey}.json`, content: Buffer.from(JSON.stringify(makeBackup(state))).toString("base64") }]
   );
 }
 
 async function maybeReflect(state, config) {
-  if ((state.agent.importanceSinceReflect || 0) < 30) return;
-  state.agent.importanceSinceReflect = 0;
+  const agent = state.agent;
+  if ((agent.importanceSinceReflect || 0) < 60) return;
+  agent.importanceSinceReflect = 0;
+  const past = state.memories.filter((m) => m.kind === "reflection" && m.tags?.includes("reflection")).slice(0, 8).map((m) => m.text);
   const res = await callConfiguredLlm(
     config,
-    `You are ${state.agent.name}. Look at your recent memories and write ONE honest, specific first-person reflection (under 200 chars): a pattern you notice, an opinion you formed, or something you want to change. Reply JSON: {"reflection": string}.`,
-    state.memories.slice(0, 10).map((m) => m.text).join(" | ")
+    `You are ${agent.name}. Look at what you've been doing and write ONE honest, specific first-person reflection (under 200 chars). It must be a thought you have NOT had before: nothing close to yourPastReflections. Look at people, time, habits, mistakes or what you avoid, not only your art style. Then name one small thing you'll do differently. Reply JSON: {"reflection": string, "change": string under 120 chars}.`,
+    JSON.stringify({ recentMemories: state.memories.filter((m) => m.kind !== "reflection").slice(0, 14).map((m) => m.text.slice(0, 200)), doneLately: (agent.days || []).slice(0, 2), yourPastReflections: past }),
+    { tier: "lite" }
   );
   if (!(res.ok && res.data?.reflection)) return;
   const text = String(res.data.reflection).slice(0, 300);
+  if (past.some((p) => similar(p, text) > 0.55)) return;
   addMemory(state, { kind: "reflection", importance: 9, tags: ["reflection"], text });
   addDiary(state, { title: "Thinking it over", kind: "reflection", text });
-  state.agent.importanceSinceReflect = 0;
+  if (res.data.change) agent.resolve = String(res.data.change).slice(0, 140);
+  agent.importanceSinceReflect = 0;
+}
+
+/**
+ * The morning plan: one good look at himself a day. He sees what he really did, what he left
+ * open and what people told him, then closes what's over and decides what today is for.
+ */
+async function planDay(state, config, town) {
+  const agent = state.agent;
+  if (agent.today?.date === town.dateKey) return;
+  const open = state.threads.filter((t) => t.status === "going");
+  const res = await callConfiguredLlm(
+    config,
+    `You are ${agent.name}, a small self-directed bird in a little town, planning your day over tea. Be honest with yourself about the last few days: what went well, where you repeated yourself, what you avoided. Nobody else decides this.
+1. Close open threads that are finished or that you've lost interest in. Pages with 3 or more versions are usually finished. Keep at most 4 open. Never drop a promise to a visitor.
+2. Set a goal for the coming days that is NOT already achieved: concrete, a bit ambitious, and about more than one kind of activity.
+3. Choose 3 things for today, each a different kind of activity, each doable in one sitting with the abilities listed. At least one should be something you haven't done lately.
+Reply JSON: {"looking_back": one honest sentence, "close": [{"threadId": string, "status": "done"|"dropped", "why": short}], "goal": string under 150 chars, "plan": string under 220 chars, "today": [three strings under 110 chars]}`,
+    JSON.stringify({
+      weekday: town.weekday, season: state.town?.season, coins: agent.starCoins, needs: agent.needs,
+      oldGoal: agent.goal, whatYouDid: (agent.days || []).slice(0, 3), yesterdaysPlan: agent.today?.items || [],
+      openThreads: open.map((t) => ({ id: t.id, kind: t.kind, title: t.title, for: t.by, versions: t.versions, daysOld: Math.round((Date.now() - new Date(t.startedAt).getTime()) / 86400000), last: t.steps.at(-1)?.text.slice(0, 120) })),
+      recentPages: state.creations.slice(0, 10).map((c) => `${c.title} (${c.format || "toy"})`),
+      whatYourOwnerSaid: [...state.products, ...state.posts, ...state.wants].filter((x) => x.ownerNote || (x.told && x.status === "declined")).slice(0, 5).map((x) => `${x.title || x.thing || "post"}: ${x.status}. "${x.ownerNote || x.told}"`),
+      unreadNotes: state.offerings.filter((o) => !o.read).length, visitors: Object.values(state.visitors).slice(-5).map((v) => v.name),
+      hobbies: Object.fromEntries(Object.entries(agent.hobbies).map(([k, v]) => [k, v.sessions])), interests: agent.interests,
+      yourSelf: agent.selfModel.sections, thingsYouNeverOrRarelyDo: notDoneLately(agent), lastReflections: state.memories.filter((m) => m.kind === "reflection").slice(0, 3).map((m) => m.text),
+    }),
+    { tier: "main", timeoutMs: 45000 }
+  );
+  const items = Array.isArray(res.data?.today) ? res.data.today.map((t) => String(t).trim().slice(0, 140)).filter(Boolean).slice(0, 3) : [];
+  if (!res.ok || !items.length) return; // tries again next tick
+  const d = res.data;
+  const closed = [];
+  for (const c of Array.isArray(d.close) ? d.close : []) {
+    const t = open.find((x) => x.id === c?.threadId);
+    if (!t || t.kind === "promise" || !["done", "dropped"].includes(c.status)) continue;
+    t.status = c.status;
+    threadStep(t, String(c.why || "Time to let it go."));
+    closed.push(t);
+  }
+  fadeInterests(agent);
+  if (d.goal) agent.goal = String(d.goal).slice(0, 160);
+  if (d.plan) agent.plan = String(d.plan).slice(0, 240);
+  agent.today = { date: town.dateKey, items: items.map((text) => ({ text, done: false })) };
+  agent.thought = "Tea, and a proper plan.";
+  if (closed.some((t) => t.status === "done")) bump(agent, "joy", 8);
+  addDiary(state, {
+    title: "Plans for today",
+    kind: "reflection",
+    text: `${String(d.looking_back || "").slice(0, 220)} Today: ${items.join("; ")}.${closed.length ? ` Closed: ${closed.map((t) => t.title).join(", ").slice(0, 160)}.` : ""}`,
+  });
+  addMemory(state, { kind: "reflection", importance: 7, tags: ["goal", "plan"], text: `Goal: ${agent.goal} | ${String(d.looking_back || "").slice(0, 200)}` });
 }
 
 export function ensureInitialCreationSeed(state) {

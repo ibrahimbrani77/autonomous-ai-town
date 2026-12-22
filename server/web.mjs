@@ -71,17 +71,34 @@ export async function readWikipediaArticle(title, allowBrowse) {
 /* ------------------------------------------------------------------ */
 import dns from "node:dns/promises";
 import net from "node:net";
+import http from "node:http";
+import https from "node:https";
+
+const PRIVATE = new net.BlockList();
+for (const [ip, bits] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 3]]) PRIVATE.addSubnet(ip, bits, "ipv4");
+// loopback, local, multicast, and the ranges that wrap an IPv4 address (NAT64, 6to4, Teredo); mapped addresses use the IPv4 rules above
+for (const [ip, bits] of [["::", 96], ["64:ff9b::", 16], ["2001::", 32], ["2002::", 16], ["fc00::", 7], ["fe80::", 9], ["ff00::", 8]]) PRIVATE.addSubnet(ip, bits, "ipv6");
 
 /** True for loopback, private, link-local (cloud metadata), CGNAT and other non-public ranges. */
 export function isPrivateAddress(ip) {
-  if (net.isIPv6(ip)) {
-    const v = ip.toLowerCase();
-    if (v.startsWith("::ffff:")) return isPrivateAddress(v.slice(7));
-    return v === "::" || v === "::1" || v.startsWith("fc") || v.startsWith("fd") || v.startsWith("fe80") || v.startsWith("ff");
-  }
-  const [a, b] = ip.split(".").map(Number);
-  return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19));
+  const family = net.isIP(ip);
+  return !family || PRIVATE.check(ip, family === 6 ? "ipv6" : "ipv4");
+}
+
+/** GET one URL. The address is checked again at connection time, so DNS can't change its answer in between. */
+function getPublic(u) {
+  return new Promise((resolve, reject) => {
+    const req = (u.protocol === "https:" ? https : http).get(u, {
+      signal: AbortSignal.timeout(12000),
+      headers: { "User-Agent": "KiwiTownBot/1.0 (a small AI bird reading the web)", Accept: "text/html,text/plain;q=0.9", "Accept-Encoding": "identity" },
+      lookup: (host, opts, cb) =>
+        dns.lookup(host, { all: true }).then((addrs) => {
+          if (!addrs.length || addrs.some((a) => isPrivateAddress(a.address))) return cb(new Error("That address is private."));
+          return opts.all ? cb(null, addrs) : cb(null, addrs[0].address, addrs[0].family);
+        }, cb),
+    }, resolve);
+    req.on("error", reject);
+  });
 }
 
 async function assertPublicUrl(raw) {
@@ -112,31 +129,28 @@ export async function readAnyPage(rawUrl) {
   let url = String(rawUrl || "").trim();
   for (let hop = 0; hop < 4; hop += 1) {
     const u = await assertPublicUrl(url);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 9000);
     let res;
     try {
-      res = await fetch(u, { redirect: "manual", signal: controller.signal, headers: { "User-Agent": "KiwiTownBot/1.0 (a small AI bird reading the web)", Accept: "text/html,text/plain;q=0.9" } });
-    } catch { clearTimeout(timer); throw new Error("The page didn't answer."); }
-    if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
-      clearTimeout(timer);
-      url = new URL(res.headers.get("location"), u).toString();
+      res = await getPublic(u);
+    } catch { throw new Error("The page didn't answer."); }
+    if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+      res.destroy();
+      url = new URL(res.headers.location, u).toString();
       continue;
     }
     try {
-      if (!res.ok) throw new Error(`The page answered ${res.status}.`);
-      const type = res.headers.get("content-type") || "";
+      if (res.statusCode !== 200) throw new Error(`The page answered ${res.statusCode}.`);
+      const type = res.headers["content-type"] || "";
       if (!/text\/html|text\/plain|application\/xhtml/i.test(type)) throw new Error("That isn't a readable text page.");
-      const reader = res.body.getReader();
       const chunks = [];
       let size = 0;
-      while (size < 1_500_000) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        size += value.length;
-      }
-      reader.cancel().catch(() => {});
+      try {
+        for await (const chunk of res) {
+          chunks.push(chunk);
+          size += chunk.length;
+          if (size >= 1_500_000) break;
+        }
+      } catch { if (!size) throw new Error("The page didn't answer."); }
       const html = Buffer.concat(chunks).toString("utf8");
       const title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || u.hostname).replace(/\s+/g, " ").trim().slice(0, 120);
       const links = [];
@@ -150,7 +164,7 @@ export async function readAnyPage(rawUrl) {
       }
       return { url: u.toString(), title, text: htmlToText(type.includes("plain") ? html.replace(/</g, "&lt;") : html).slice(0, 3500), links };
     } finally {
-      clearTimeout(timer);
+      res.destroy();
     }
   }
   throw new Error("Too many redirects.");

@@ -19,7 +19,7 @@ export function createDefaultState() {
     agent: {
       name: "Kiwi",
       petName: "Mochi",
-      goal: "Save 30 Star Coins for a midnight railway ticket & build 5 tiny web toys",
+      goal: "Find out what I'm good at, and make one thing a stranger would come back for",
       plan: "",
       starCoins: 100,
       purseTopUp: 1,
@@ -111,15 +111,14 @@ export function loadWorldState() {
     saveWorldState(initial);
     return initial;
   }
+  // Never replace a world we can't read with a blank one: keep the file and stop.
+  // (On Render a failed start leaves the previous version running.)
+  const raw = fs.readFileSync(STATE_FILE, "utf8");
   try {
-    const raw = fs.readFileSync(STATE_FILE, "utf8");
-    const parsed = JSON.parse(raw);
-    migrateState(parsed);
-    return parsed;
-  } catch {
-    const fallback = createDefaultState();
-    saveWorldState(fallback);
-    return fallback;
+    return migrateState(JSON.parse(raw));
+  } catch (err) {
+    fs.writeFileSync(`${STATE_FILE}.unreadable-${Date.now()}`, raw, "utf8");
+    throw new Error(`Kiwi's saved world could not be loaded, so nothing was overwritten: ${err.message}`);
   }
 }
 
@@ -144,6 +143,21 @@ export function migrateState(st) {
   if (!a.purseTopUp) {
     a.starCoins = Math.max(a.starCoins || 0, 100);
     a.purseTopUp = 1;
+  }
+  if (!Array.isArray(a.days)) a.days = [];
+  // one-time tidy of what older versions left behind
+  if (!a.tidied) {
+    a.tidied = 1;
+    const merged = {};
+    for (const [k, v] of Object.entries(a.interests || {})) {
+      const twin = Object.keys(merged).find((m) => m.toLowerCase() === k.toLowerCase());
+      merged[twin || k] = Math.max(merged[twin] || 0, v);
+    }
+    a.interests = merged;
+    for (const t of st.threads || []) t.title = String(t.title || "Untitled").replace(/\s+v\d+$/i, "");
+    // notes his backup mode marked as read without ever answering
+    for (const o of st.offerings || []) if (o.read && !o.reply && o.name !== "Memory Check") o.read = false;
+    for (const m of st.beingMessages || []) m.seen = true;
   }
   a.lastDigestDate ??= "";
   a.notifyCount ??= 0;
