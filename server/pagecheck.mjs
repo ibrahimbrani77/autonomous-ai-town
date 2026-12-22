@@ -20,6 +20,10 @@ export function fixDoubleScale(html) {
   if (!scaled) return html;
   const r = scaled[1];
   const ratio = r.replace(".", "\\.");
+  // Drawing on a fixed "logical" sheet: shrink it to fit the screen, centred.
+  if (/const logicalWidth = \d+;/.test(html) && /const logicalHeight = \d+;/.test(html)) {
+    return html.replace(/ctx\.scale\([^)]*\);/, "const fit = Math.min(canvas.width / logicalWidth, canvas.height / logicalHeight); ctx.setTransform(fit, 0, 0, fit, (canvas.width - logicalWidth * fit) / 2, (canvas.height - logicalHeight * fit) / 2);");
+  }
   return html
     .replace(new RegExp(`^([ \\t]*)(\\w+) = (canvas\\.(?:width|height)) = ([\\w.]+) \\* ${ratio};`, "gm"), (_, pad, v, c, size) => `${pad}${c} = ${size} * ${r}; ${v} = ${size};`)
     .replace(/^([ \t]*(?:(?:const|let|var) )?\w+ = canvas\.(?:width|height));/gm, (_, set) => `${set} / ${r};`);

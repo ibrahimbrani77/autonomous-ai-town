@@ -132,6 +132,7 @@ test("canvas drawings scaled twice are corrected, correct ones untouched", () =>
   const scale = "\nctx.scale(window.devicePixelRatio, window.devicePixelRatio);";
   assert.match(fixDoubleScale("  width = canvas.width;" + scale), /width = canvas\.width \/ window\.devicePixelRatio;/);
   assert.match(fixDoubleScale("  width = canvas.width = window.innerWidth * window.devicePixelRatio;" + scale), /canvas\.width = window\.innerWidth \* window\.devicePixelRatio; width = window\.innerWidth;/);
+  assert.match(fixDoubleScale("const logicalWidth = 800; const logicalHeight = 500;" + scale), /ctx\.setTransform\(fit/);
   for (const ok of ["  width = canvas.width;", "  canvas.width = w * window.devicePixelRatio;" + scale, "  width = canvas.width / window.devicePixelRatio;" + scale]) assert.equal(fixDoubleScale(ok), ok);
 });
 
