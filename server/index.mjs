@@ -3,7 +3,7 @@ import { notifyOwner, notifyConfigured, publicUrl } from "./notify.mjs";
 import { publishToBluesky, socialConfigured } from "./social.mjs";
 import { fixDoubleScale } from "./pagecheck.mjs";
 import { flushNow, persistStatus, restoreFromStore } from "./persist.mjs";
-import { decide, resultPage, reviewPage, setOwnerSecret, verifyReview } from "./owner.mjs";
+import { decide, resultPage, reviewLink, reviewPage, setOwnerSecret, verifyReview } from "./owner.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -183,7 +183,10 @@ function applyDecision(kind, id, decision, extra) {
       const page = worldState.creations.find((c) => c.url && post.link.endsWith(c.url));
       publishToBluesky(post.text, post.link, page?.title || "Kiwi's Gazette")
         .then((url) => Object.assign(post, { status: "posted", postUrl: url, postedAt: new Date().toISOString() }))
-        .catch((e) => Object.assign(post, { status: "failed", error: String(e.message).slice(0, 160) }))
+        .catch((e) => {
+          Object.assign(post, { status: "failed", error: String(e.message).slice(0, 160) });
+          return notifyOwner("approval", "Kiwi's post didn't go out", `You approved this, but Bluesky refused it:\n\n"${post.text}"\n\nReason: ${post.error}\n\nEdit it or try again:\n${reviewLink("post", post.id) || "(use the Setup tab)"}`);
+        })
         .finally(() => { saveWorldState(worldState); broadcastState(); });
       result.message = "Approved. Posting to Bluesky now.";
     }

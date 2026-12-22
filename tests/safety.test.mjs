@@ -11,7 +11,7 @@ process.env.REDIS_URL = redis.url;
 const store = await import("../server/store.mjs");
 const util = await import("../server/util.mjs");
 const persist = await import("../server/persist.mjs");
-const { decide } = await import("../server/owner.mjs");
+const { decide, reviewLink, reviewPage, setOwnerSecret } = await import("../server/owner.mjs");
 const { makeBackup, readBackup } = await import("../server/backup.mjs");
 const { isPrivateAddress, readAnyPage } = await import("../server/web.mjs");
 const { pageProblems, extractHtml, fixDoubleScale } = await import("../server/pagecheck.mjs");
@@ -132,7 +132,10 @@ test("canvas drawings scaled twice are corrected, correct ones untouched", () =>
   const scale = "\nctx.scale(window.devicePixelRatio, window.devicePixelRatio);";
   assert.match(fixDoubleScale("  width = canvas.width;" + scale), /width = canvas\.width \/ window\.devicePixelRatio;/);
   assert.match(fixDoubleScale("  width = canvas.width = window.innerWidth * window.devicePixelRatio;" + scale), /canvas\.width = window\.innerWidth \* window\.devicePixelRatio; width = window\.innerWidth;/);
-  assert.match(fixDoubleScale("const logicalWidth = 800; const logicalHeight = 500;" + scale), /ctx\.setTransform\(fit/);
+  assert.match(fixDoubleScale("const logicalWidth = 800; const logicalHeight = 500;" + scale), /fit = Math\.min\(c\.width \/ 800[^}]*ctx\.setTransform\(fit/);
+  const fits = "const logicalWidth = 800; const logicalHeight = 500; const k = w / logicalWidth;" + scale + "\nctx.scale(k, k);";
+  assert.equal(fixDoubleScale(fits), fits);
+  assert.match(fixDoubleScale("const logicalWidth = 800; const logicalHeight = 500; ctx.scale(2, 1);" + scale), /ctx\.scale\(2, 1\);\n\{ const c/);
   for (const ok of ["  width = canvas.width;", "  canvas.width = w * window.devicePixelRatio;" + scale, "  width = canvas.width / window.devicePixelRatio;" + scale]) assert.equal(fixDoubleScale(ok), ok);
 });
 
@@ -156,6 +159,12 @@ test("a long post fits Bluesky because its link is a card; a failed one can be r
   assert.equal(sent[1].record.embed.external.uri, link);
   const s = world();
   s.posts.push({ id: "p", text: "hello there", status: "failed", error: "too big" });
+  setOwnerSecret("test-secret");
+  process.env.PUBLIC_URL = "https://kiwi.test";
+  const q = Object.fromEntries(new URL(reviewLink("post", "p")).searchParams);
+  assert.match(reviewPage(s, q), /<textarea[^>]*>hello there<[\s\S]*value="approve"/);
   assert.ok(decide(s, "post", "p", "approve", {}).ok);
+  assert.match(reviewPage(Object.assign(s, { posts: [{ id: "p", status: "posted" }] }), q), /Already decided/);
+  s.posts[0].status = "approved";
   assert.ok(!decide(s, "post", "p", "approve", {}).ok);
 });

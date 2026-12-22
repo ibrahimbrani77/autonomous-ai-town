@@ -65,5 +65,5 @@ export function pushCreation(state, created) {
 
 /** What browsers receive: the whole world minus the long tail of history. */
 export function publicState(state) {
-  return { ...state, memories: state.memories.slice(0, 40), diary: state.diary.slice(0, 80) };
+  return { ...state, memoryCount: state.memories.length, memories: state.memories.slice(0, 40), diary: state.diary.slice(0, 80) };
 }

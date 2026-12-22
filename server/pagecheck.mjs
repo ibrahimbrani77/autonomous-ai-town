@@ -16,13 +16,16 @@ export function extractHtml(raw) {
  * the edge on phones. Keep the drawing size in CSS pixels instead.
  */
 export function fixDoubleScale(html) {
-  const scaled = html.match(/\.scale\(\s*((?:window\.)?devicePixelRatio|dpr)\s*,\s*\1\s*\)/);
+  const scaled = html.match(/\b(\w+)\.scale\(\s*((?:window\.)?devicePixelRatio|dpr)\s*,\s*\2\s*\);?/);
   if (!scaled) return html;
-  const r = scaled[1];
+  const [call, ctx, r] = scaled;
   const ratio = r.replace(".", "\\.");
-  // Drawing on a fixed "logical" sheet: shrink it to fit the screen, centred.
-  if (/const logicalWidth = \d+;/.test(html) && /const logicalHeight = \d+;/.test(html)) {
-    return html.replace(/ctx\.scale\([^)]*\);/, "const fit = Math.min(canvas.width / logicalWidth, canvas.height / logicalHeight); ctx.setTransform(fit, 0, 0, fit, (canvas.width - logicalWidth * fit) / 2, (canvas.height - logicalHeight * fit) / 2);");
+  // Drawing on a fixed "logical" sheet and never fitting it: shrink it to the screen, centred.
+  const w = html.match(/const logicalWidth = (\d+);/)?.[1];
+  const h = html.match(/const logicalHeight = (\d+);/)?.[1];
+  if (w && h) {
+    if (/\/\s*logical(Width|Height)|(style|canvas)\.(width|height)\s*=\s*[^;]*logical/.test(html)) return html; // already fits it
+    return html.replace(call, () => `{ const c = ${ctx}.canvas, fit = Math.min(c.width / ${w}, c.height / ${h}); ${ctx}.setTransform(fit, 0, 0, fit, (c.width - ${w} * fit) / 2, (c.height - ${h} * fit) / 2); }`);
   }
   return html
     .replace(new RegExp(`^([ \\t]*)(\\w+) = (canvas\\.(?:width|height)) = ([\\w.]+) \\* ${ratio};`, "gm"), (_, pad, v, c, size) => `${pad}${c} = ${size} * ${r}; ${v} = ${size};`)
