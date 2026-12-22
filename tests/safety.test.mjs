@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { mockRedis, goodPage, tempWorld } from "./helpers.mjs";
 
@@ -13,7 +14,7 @@ const persist = await import("../server/persist.mjs");
 const { decide } = await import("../server/owner.mjs");
 const { makeBackup, readBackup } = await import("../server/backup.mjs");
 const { isPrivateAddress, readAnyPage } = await import("../server/web.mjs");
-const { pageProblems, extractHtml } = await import("../server/pagecheck.mjs");
+const { pageProblems, extractHtml, fixDoubleScale } = await import("../server/pagecheck.mjs");
 const world = () => store.migrateState(store.createDefaultState());
 const page = (n, extra = {}) => ({ id: `i${n}`, title: `P${n}`, kind: "Made by Kiwi", url: `/creations/p${n}.html`, threadId: `t${n}`, ...extra });
 
@@ -125,4 +126,35 @@ test("page check catches what breaks pages", () => {
   has(goodPage().replace("<title>", '<script src="https://cdn.example/x.js"></script><title>'), /another website/);
   has(goodPage(), /lost more than half/, goodPage("/*" + "x".repeat(9000) + "*/"));
   assert.ok(extractHtml("```html\n" + goodPage() + "\n```").endsWith("</html>"));
+});
+
+test("canvas drawings scaled twice are corrected, correct ones untouched", () => {
+  const scale = "\nctx.scale(window.devicePixelRatio, window.devicePixelRatio);";
+  assert.match(fixDoubleScale("  width = canvas.width;" + scale), /width = canvas\.width \/ window\.devicePixelRatio;/);
+  assert.match(fixDoubleScale("  width = canvas.width = window.innerWidth * window.devicePixelRatio;" + scale), /canvas\.width = window\.innerWidth \* window\.devicePixelRatio; width = window\.innerWidth;/);
+  for (const ok of ["  width = canvas.width;", "  canvas.width = w * window.devicePixelRatio;" + scale, "  width = canvas.width / window.devicePixelRatio;" + scale]) assert.equal(fixDoubleScale(ok), ok);
+});
+
+test("a long post fits Bluesky because its link is a card; a failed one can be retried", async () => {
+  const sent = [];
+  const srv = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (d) => (raw += d));
+    req.on("end", () => {
+      sent.push(JSON.parse(raw));
+      res.end(JSON.stringify({ did: "d", handle: "h", accessJwt: "t", uri: "at://d/app.bsky.feed.post/r1" }));
+    });
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  srv.unref();
+  Object.assign(process.env, { BLUESKY_SERVICE: `http://127.0.0.1:${srv.address().port}`, BLUESKY_HANDLE: "h", BLUESKY_APP_PASSWORD: "test" });
+  const { publishToBluesky } = await import("../server/social.mjs");
+  const link = "https://autonomous-ai-town.onrender.com/creations/clockwork-cylinder-box-v3-9998.html";
+  assert.equal(await publishToBluesky("x".repeat(260), link, "Box"), "https://bsky.app/profile/h/post/r1");
+  assert.equal(sent[1].record.text.length, 260);
+  assert.equal(sent[1].record.embed.external.uri, link);
+  const s = world();
+  s.posts.push({ id: "p", text: "hello there", status: "failed", error: "too big" });
+  assert.ok(decide(s, "post", "p", "approve", {}).ok);
+  assert.ok(!decide(s, "post", "p", "approve", {}).ok);
 });

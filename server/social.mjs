@@ -21,19 +21,12 @@ async function xrpc(method, body, token) {
   return data;
 }
 
-/** Posts text (+ optional link, made clickable). Returns the post's web URL. */
-export async function publishToBluesky(text, link) {
+/** Posts text, with the link as a preview card (a link inside the text counts toward the 300 limit). Returns the post's web URL. */
+export async function publishToBluesky(text, link, linkTitle = "Kiwi's Town") {
   if (!socialConfigured()) throw new Error("Bluesky isn't connected (BLUESKY_HANDLE / BLUESKY_APP_PASSWORD not set).");
   const session = await xrpc("com.atproto.server.createSession", { identifier: process.env.BLUESKY_HANDLE, password: process.env.BLUESKY_APP_PASSWORD });
-  let full = String(text).trim();
-  const facets = [];
-  if (link) {
-    const prefix = `${full}\n\n`;
-    const byteStart = Buffer.byteLength(prefix, "utf8");
-    full = `${prefix}${link}`;
-    facets.push({ index: { byteStart, byteEnd: byteStart + Buffer.byteLength(link, "utf8") }, features: [{ $type: "app.bsky.richtext.facet#link", uri: link }] });
-  }
-  const record = { $type: "app.bsky.feed.post", text: full, createdAt: new Date().toISOString(), ...(facets.length ? { facets } : {}) };
+  const embed = link ? { embed: { $type: "app.bsky.embed.external", external: { uri: link, title: linkTitle, description: "Made by Kiwi, a small AI bird in a 3D town." } } } : {};
+  const record = { $type: "app.bsky.feed.post", text: String(text).trim(), createdAt: new Date().toISOString(), ...embed };
   const out = await xrpc("com.atproto.repo.createRecord", { repo: session.did, collection: "app.bsky.feed.post", record }, session.accessJwt);
   const rkey = String(out.uri || "").split("/").pop();
   return `https://bsky.app/profile/${session.handle || process.env.BLUESKY_HANDLE}/post/${rkey}`;

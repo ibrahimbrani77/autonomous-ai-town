@@ -63,7 +63,7 @@ export function isPending(kind, item) {
     ((kind === "product" && item.status === "proposed") ||
       (kind === "want" && item.status === "waiting") ||
       (kind === "commission" && item.status === "quoted") ||
-      (kind === "post" && item.status === "draft") ||
+      (kind === "post" && (item.status === "draft" || item.status === "failed")) ||
       (kind === "commissionpaid" && item.status === "approved"))
   );
 }
@@ -106,7 +106,7 @@ export function decide(state, kind, id, decision, { paymentLink = "", note = "",
     if (approve) {
       const edited = String(text || "").trim().slice(0, 260);
       Object.assign(item, { status: "approved", text: edited || item.text, ownerNote, decidedAt: now });
-      diary(state, "My post was approved", "shop", `My owner OK'd my post: "${item.text.slice(0, 120)}"`);
+      if (!item.error) diary(state, "My post was approved", "shop", `My owner OK'd my post: "${item.text.slice(0, 120)}"`);
     } else {
       Object.assign(item, { status: "declined", ownerNote, decidedAt: now });
       memory(state, 6, ["social", "declined"], `My owner didn't post my draft "${item.text.slice(0, 80)}".${ownerNote ? ` Reason: ${ownerNote}` : ""}`);

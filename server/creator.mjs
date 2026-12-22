@@ -1,3 +1,4 @@
+import { fixDoubleScale } from "./pagecheck.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -66,7 +67,7 @@ export function buildAndSaveCreation({
 /** The current source of a page, so the next version can build on it. */
 export function readCreation(creation) {
   const file = path.join(CREATIONS_DIR, path.basename(pageFile(creation) || "-"));
-  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  return fs.existsSync(file) ? fixDoubleScale(fs.readFileSync(file, "utf8")) : "";
 }
 
 /** Finished pages that an old version limit pushed out of storage; put back once. */

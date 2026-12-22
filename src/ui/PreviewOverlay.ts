@@ -725,8 +725,8 @@ export class PreviewOverlay {
     const wants = (state.wants || []).filter((w) => w.status === "waiting");
     const quoted = (state.commissions || []).filter((c) => c.status === "quoted");
     const awaitingPay = (state.commissions || []).filter((c) => c.status === "approved");
-    const drafts = (state.posts || []).filter((p) => p.status === "draft");
-    const manual = (state.posts || []).filter((p) => p.status === "approved-manual" || p.status === "failed");
+    const drafts = (state.posts || []).filter((p) => p.status === "draft" || p.status === "failed");
+    const manual = (state.posts || []).filter((p) => p.status === "approved-manual");
     if (!products.length && !wants.length && !quoted.length && !awaitingPay.length && !drafts.length && !manual.length) {
       box.append(el("div", "hint", "Nothing waiting."));
       return;
@@ -765,7 +765,7 @@ export class PreviewOverlay {
       const card = el("div", "diary-entry");
       card.dataset.kind = "post";
       card.dataset.id = p.id;
-      card.append(el("div", "diary-entry-meta", "wants to post on Bluesky"));
+      card.append(el("div", "diary-entry-meta", p.status === "failed" ? `posting failed (${p.error || "unknown"}). Approve to try again.` : "wants to post on Bluesky"));
       const tx = el("textarea", "owner-input");
       tx.dataset.role = "post-text";
       tx.value = p.text;
@@ -778,7 +778,7 @@ export class PreviewOverlay {
     }
     for (const p of manual) {
       const card = el("div", "diary-entry");
-      card.append(el("div", "diary-entry-meta", p.status === "failed" ? `posting failed: ${p.error || ""}` : "approved · post it yourself"), el("div", "diary-entry-text", p.link ? `${p.text}\n\n${p.link}` : p.text));
+      card.append(el("div", "diary-entry-meta", "approved · post it yourself"), el("div", "diary-entry-text", p.link ? `${p.text}\n\n${p.link}` : p.text));
       box.append(card);
     }
     for (const c of quoted) {

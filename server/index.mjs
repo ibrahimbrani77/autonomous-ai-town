@@ -1,6 +1,7 @@
 import http from "node:http";
 import { notifyOwner, notifyConfigured, publicUrl } from "./notify.mjs";
 import { publishToBluesky, socialConfigured } from "./social.mjs";
+import { fixDoubleScale } from "./pagecheck.mjs";
 import { flushNow, persistStatus, restoreFromStore } from "./persist.mjs";
 import { decide, resultPage, reviewPage, setOwnerSecret, verifyReview } from "./owner.mjs";
 import fs from "node:fs";
@@ -179,7 +180,8 @@ function applyDecision(kind, id, decision, extra) {
       result.message = "Approved. Bluesky isn't connected, so copy the text from the Setup tab and post it yourself.";
     } else {
       post.status = "posting";
-      publishToBluesky(post.text, post.link)
+      const page = worldState.creations.find((c) => c.url && post.link.endsWith(c.url));
+      publishToBluesky(post.text, post.link, page?.title || "Kiwi's Gazette")
         .then((url) => Object.assign(post, { status: "posted", postUrl: url, postedAt: new Date().toISOString() }))
         .catch((e) => Object.assign(post, { status: "failed", error: String(e.message).slice(0, 160) }))
         .finally(() => { saveWorldState(worldState); broadcastState(); });
@@ -235,7 +237,8 @@ function serveFileSafe(res, baseDir, relPath, isUserCreation = false) {
     headers["Content-Security-Policy"] = "sandbox allow-scripts";
   }
   res.writeHead(200, headers);
-  fs.createReadStream(fullPath).pipe(res);
+  if (isUserCreation && /\.html$/i.test(fullPath)) res.end(fixDoubleScale(fs.readFileSync(fullPath, "utf8")));
+  else fs.createReadStream(fullPath).pipe(res);
   return true;
 }
 

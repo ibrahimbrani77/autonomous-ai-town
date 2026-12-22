@@ -7,7 +7,22 @@ export function extractHtml(raw) {
   if (start < 0) return null;
   text = text.slice(start);
   const end = text.toLowerCase().lastIndexOf("</html>");
-  return end > 0 ? text.slice(0, end + 7) : text;
+  return fixDoubleScale(end > 0 ? text.slice(0, end + 7) : text);
+}
+
+/**
+ * His most common canvas mistake: scaling the context for sharp screens AND using the
+ * already-scaled canvas size as the drawing size, which pushes half the picture off
+ * the edge on phones. Keep the drawing size in CSS pixels instead.
+ */
+export function fixDoubleScale(html) {
+  const scaled = html.match(/\.scale\(\s*((?:window\.)?devicePixelRatio|dpr)\s*,\s*\1\s*\)/);
+  if (!scaled) return html;
+  const r = scaled[1];
+  const ratio = r.replace(".", "\\.");
+  return html
+    .replace(new RegExp(`^([ \\t]*)(\\w+) = (canvas\\.(?:width|height)) = ([\\w.]+) \\* ${ratio};`, "gm"), (_, pad, v, c, size) => `${pad}${c} = ${size} * ${r}; ${v} = ${size};`)
+    .replace(/^([ \t]*(?:(?:const|let|var) )?\w+ = canvas\.(?:width|height));/gm, (_, set) => `${set} / ${r};`);
 }
 
 /** Returns a list of problems; empty means it's fit to publish. */
