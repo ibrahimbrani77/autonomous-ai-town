@@ -1,12 +1,13 @@
+import { KeepClear, buildLandscape } from "./Landscape";
 import {
   Color3,
+  DynamicTexture,
   Mesh,
   MeshBuilder,
   PBRMaterial,
   PointLight,
   Scene,
   ShadowGenerator,
-  StandardMaterial,
   TransformNode,
   Vector3,
 } from "@babylonjs/core";
@@ -76,6 +77,85 @@ export type InteractiveTarget = LandmarkId | "companion" | "pet";
 export interface InteractiveMetadata {
   interactive: InteractiveTarget;
   hint: string;
+}
+
+/** Rows of overlapping shingles, painted once and tinted by each roof's own colour. */
+function shingles(scene: Scene, u: number, v: number): DynamicTexture {
+  const tex = new DynamicTexture("shingles", 256, scene, true);
+  const ctx = tex.getContext() as CanvasRenderingContext2D;
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, 256, 256);
+  for (let row = 0; row < 4; row++) {
+    for (let col = -1; col < 4; col++) {
+      const x = col * 64 + (row % 2) * 32;
+      const shade = 205 + ((row * 37 + ((col + 4) % 4) * 53) % 45);
+      const g = ctx.createLinearGradient(0, row * 64, 0, row * 64 + 64);
+      g.addColorStop(0, `rgb(${shade - 75},${shade - 75},${shade - 70})`);
+      g.addColorStop(0.25, `rgb(${shade},${shade},${shade})`);
+      g.addColorStop(1, "rgb(255,255,255)");
+      ctx.fillStyle = g;
+      ctx.fillRect(x + 1.5, row * 64, 61, 62);
+    }
+  }
+  tex.update();
+  tex.uScale = u;
+  tex.vScale = v;
+  return tex;
+}
+
+/** A lit window with a frame and crossbars; `yaw` turns it to face out of any wall. */
+function addWindow(scene: Scene, parent: TransformNode, name: string, at: Vector3, yaw: number, w: number, h: number, glass: PBRMaterial, frame: PBRMaterial): void {
+  const root = new TransformNode(name, scene);
+  root.parent = parent;
+  root.position = at;
+  root.rotation.y = yaw;
+  const bar = (bw: number, bh: number, d: number, x: number, y: number, z: number, mat: PBRMaterial) => {
+    const b = MeshBuilder.CreateBox(`${name}_bar`, { width: bw, height: bh, depth: d }, scene);
+    b.position.set(x, y, z);
+    b.material = mat;
+    b.parent = root;
+  };
+  bar(w, h, 0.08, 0, 0, 0, glass);
+  for (const s of [-1, 1]) {
+    bar(w + 0.14, 0.07, 0.13, 0, (s * h) / 2, 0, frame);
+    bar(0.07, h + 0.07, 0.13, (s * w) / 2, 0, 0, frame);
+  }
+  bar(0.05, h, 0.12, 0, 0, 0, frame);
+  bar(w, 0.05, 0.12, 0, 0, 0, frame);
+  bar(w + 0.14, 0.12, 0.26, 0, -h / 2 - 0.09, 0.1, frame);
+}
+
+/**
+ * Joins still pieces that share a material and a click target, so the graphics card
+ * draws a whole building in a few goes instead of dozens.
+ */
+function joinStill(meshes: Mesh[], parent: TransformNode, shadows: ShadowGenerator): void {
+  const casters = new Set(shadows.getShadowMap()?.renderList || []);
+  const groups = new Map<string, Mesh[]>();
+  for (const m of meshes) {
+    if (!m.material || m.hasThinInstances || !m.getTotalVertices()) continue;
+    const meta = m.metadata as InteractiveMetadata | null;
+    const key = [m.material.uniqueId, meta?.interactive || "", casters.has(m), m.receiveShadows].join("|");
+    groups.set(key, [...(groups.get(key) || []), m]);
+  }
+  for (const group of groups.values()) {
+    const [first] = group;
+    if (group.length < 2) {
+      first.freezeWorldMatrix();
+      continue;
+    }
+    const { metadata, receiveShadows, isPickable } = first;
+    const casts = casters.has(first);
+    if (casts) for (const m of group) shadows.removeShadowCaster(m);
+    const joined = Mesh.MergeMeshes(group, true, true);
+    if (!joined) continue;
+    joined.metadata = metadata;
+    joined.receiveShadows = receiveShadows;
+    joined.isPickable = isPickable;
+    joined.parent = parent;
+    if (casts) shadows.addShadowCaster(joined);
+    joined.freezeWorldMatrix();
+  }
 }
 
 function tagInteractive(
@@ -259,6 +339,7 @@ interface SimpleBuildingOptions {
   trimMat: PBRMaterial;
   glowMat: PBRMaterial;
   signMat: PBRMaterial;
+  snowMat?: PBRMaterial | null;
 }
 
 /**
@@ -292,11 +373,31 @@ function addSimpleBuilding(
   roof.rotation.y = Math.PI / 4;
   roof.position.y = o.height + 0.75;
   roof.material = o.roofMat;
+  roof.convertToFlatShadedMesh();
+  const eaves = MeshBuilder.CreateBox(`${o.name}Eaves`, { width: o.width + 0.16, depth: o.depth + 0.16, height: 0.14 }, scene);
+  eaves.position.y = o.height - 0.02;
+  eaves.material = o.trimMat;
+  const extras: Mesh[] = [eaves];
+  if (o.snowMat) {
+    const cap = MeshBuilder.CreateCylinder(`${o.name}Snow`, { diameterTop: 0, diameterBottom: Math.max(o.width, o.depth) * 1.12, height: 1.12, tessellation: 4 }, scene);
+    cap.rotation.y = Math.PI / 4;
+    cap.position.y = o.height + 1.03;
+    cap.material = o.snowMat;
+    cap.convertToFlatShadedMesh();
+    extras.push(cap);
+  }
 
   const front = o.depth / 2 + 0.03;
   const door = MeshBuilder.CreateBox(`${o.name}Door`, { width: 0.8, height: 1.35, depth: 0.08 }, scene);
-  door.position = new Vector3(0, 0.68, front);
-  door.material = o.glowMat;
+  door.position = new Vector3(0, 0.86, front);
+  door.material = o.trimMat;
+  const pane = MeshBuilder.CreateBox(`${o.name}DoorPane`, { width: 0.46, height: 0.42, depth: 0.1 }, scene);
+  pane.position = new Vector3(0, 1.18, front + 0.01);
+  pane.material = o.glowMat;
+  const step = MeshBuilder.CreateBox(`${o.name}Step`, { width: 1.2, height: 0.12, depth: 0.5 }, scene);
+  step.position = new Vector3(0, 0.06, front + 0.32);
+  step.material = o.trimMat;
+  extras.push(pane, step);
 
   const windows: Mesh[] = [];
   for (const side of [-1, 1]) {
@@ -304,13 +405,29 @@ function addSimpleBuilding(
     win.position = new Vector3(side * (o.width / 2 - 0.65), o.height * 0.62, front);
     win.material = o.glowMat;
     windows.push(win);
+    addWindow(scene, root, `${o.name}BackWindow${side}`, new Vector3(side * (o.width / 2 - 0.75), o.height * 0.56, -o.depth / 2 - 0.03), Math.PI, 0.6, 0.6, o.glowMat, o.trimMat);
+    addWindow(scene, root, `${o.name}SideWindow${side}`, new Vector3(side * (o.width / 2 + 0.03), o.height * 0.56, 0), (side * Math.PI) / 2, 0.62, 0.62, o.glowMat, o.trimMat);
+    const part = (w: number, h: number, x: number, y: number, d = 0.13) => {
+      const b = MeshBuilder.CreateBox(`${o.name}Frame`, { width: w, height: h, depth: d }, scene);
+      b.position = win.position.add(new Vector3(x, y, d > 0.2 ? 0.12 : 0));
+      b.material = o.trimMat;
+      extras.push(b);
+    };
+    part(0.74, 0.07, 0, 0.3);
+    part(0.74, 0.07, 0, -0.3);
+    part(0.07, 0.62, -0.33, 0);
+    part(0.07, 0.62, 0.33, 0);
+    part(0.05, 0.55, 0, 0);
+    part(0.6, 0.05, 0, 0);
+    part(0.74, 0.14, 0, -0.4, 0.26);
   }
 
   const sign = MeshBuilder.CreateBox(`${o.name}Sign`, { width: Math.min(o.width - 0.4, 1.9), height: 0.32, depth: 0.1 }, scene);
-  sign.position = new Vector3(0, Math.min(o.height - 0.25, 1.75), front + 0.02);
+  sign.position = new Vector3(0, Math.min(o.height - 0.22, 1.85), front + 0.04);
+  sign.scaling.x = 0.62;
   sign.material = o.signMat;
 
-  for (const mesh of [walls, plinth, roof, door, sign, ...windows]) {
+  for (const mesh of [walls, plinth, roof, door, sign, ...windows, ...extras]) {
     mesh.parent = root;
     mesh.receiveShadows = true;
     shadows.addShadowCaster(mesh);
@@ -364,8 +481,10 @@ export function addCustomPlace(scene: Scene, town: BuiltTown, shadows: ShadowGen
     trimMat: makePbr(scene, `${place.id}-trim`, new Color3(0.35, 0.25, 0.18), 0.8, 0.02),
     glowMat: makePbr(scene, `${place.id}-glow`, new Color3(1, 0.82, 0.5), 0.3, 0, new Color3(1, 0.7, 0.35)),
     signMat: makePbr(scene, `${place.id}-sign`, style.sign, 0.3, 0, style.sign.scale(0.8)),
+    snowMat: scene.getMaterialByName("snowMat") as PBRMaterial | null,
   });
   tagInteractive(building, place.id, `${place.name} · built in Kiwi's town`);
+  joinStill(building.getChildMeshes(false).filter((m): m is Mesh => m instanceof Mesh), town.root, shadows);
   addKindProps(scene, town.root, shadows, place, pos, style);
   const len = pos.length();
   town.landmarks[place.id] = {
@@ -416,13 +535,12 @@ function addKindProps(scene: Scene, parent: TransformNode, shadows: ShadowGenera
 
 export function buildPreviewTown(
   scene: Scene,
-  shadows: ShadowGenerator
+  shadows: ShadowGenerator,
+  look: { winter: boolean; mobile: boolean }
 ): BuiltTown {
   const root = new TransformNode("townRoot", scene);
 
   // Materials palette
-  const meadowMat = makePbr(scene, "meadowMat", new Color3(0.08, 0.14, 0.11), 0.94, 0.02);
-  const meadowTrimMat = makePbr(scene, "meadowTrimMat", new Color3(0.11, 0.18, 0.14), 0.92, 0.02);
   const stoneMat = makePbr(scene, "stoneMat", new Color3(0.24, 0.27, 0.33), 0.86, 0.06);
   const cobbleMat = makePbr(scene, "cobbleMat", new Color3(0.3, 0.33, 0.39), 0.88, 0.04);
   const darkIronMat = makePbr(scene, "darkIronMat", new Color3(0.12, 0.14, 0.18), 0.48, 0.65);
@@ -431,6 +549,8 @@ export function buildPreviewTown(
   const creamWallMat = makePbr(scene, "creamWallMat", new Color3(0.76, 0.72, 0.66), 0.85, 0.03);
   const terracottaMat = makePbr(scene, "terracottaMat", new Color3(0.72, 0.32, 0.24), 0.72, 0.05);
   const tealCanvasMat = makePbr(scene, "tealCanvasMat", new Color3(0.18, 0.58, 0.54), 0.75, 0.04);
+  const terracottaRoofMat = terracottaMat.clone("terracottaRoofMat");
+  const tealRoofMat = tealCanvasMat.clone("tealRoofMat");
   const creamCanvasMat = makePbr(scene, "creamCanvasMat", new Color3(0.88, 0.84, 0.74), 0.75, 0.03);
 
   const warmLanternMat = makePbr(
@@ -458,25 +578,22 @@ export function buildPreviewTown(
     new Color3(0.54, 0.32, 0.96)
   );
 
-  // Island terrain base
-  const ground = MeshBuilder.CreateGround(
-    "townGround",
-    { width: 64, height: 64, subdivisions: 2 },
-    scene
-  );
-  ground.material = meadowMat;
-  ground.receiveShadows = true;
-  ground.parent = root;
+  const workshopRoofMat = terracottaMat.clone("workshopRoofMat");
+  workshopRoofMat.albedoTexture = shingles(scene, 9, 4);
+  terracottaRoofMat.albedoTexture = tealRoofMat.albedoTexture = shingles(scene, 4, 2);
 
-  const townPlateau = MeshBuilder.CreateCylinder(
-    "townPlateau",
-    { diameter: 34, height: 0.14, tessellation: 48 },
-    scene
-  );
-  townPlateau.position = new Vector3(0, -0.02, 0);
-  townPlateau.material = meadowTrimMat;
-  townPlateau.receiveShadows = true;
-  townPlateau.parent = root;
+  // Land, forest and grass, kept off the paths and buildings
+  const keepClear: KeepClear[] = [
+    { x: 0, z: 0, r: 4.5 }, { x: -7.8, z: -6.2, r: 3.6 }, { x: 7.9, z: -5.2, r: 3.2 }, { x: 0, z: 8.6, r: 2.6 },
+    { x: -7.8, z: 5.8, r: 3.7 }, { x: 8.2, z: 5.6, r: 3.3 }, { x: -11.2, z: -0.6, r: 2.4 }, { x: 0, z: -11, r: 2.9 },
+    { x: 11.4, z: -0.6, r: 2.6 }, { x: -4.6, z: 11.6, r: 2 }, { x: 13.9, z: -0.6, r: 1.4 }, { x: 13.9, z: 3.4, r: 1.6 }, { x: 13.9, z: -4.6, r: 1.6 },
+  ];
+  for (const [x, z] of [[-5.2, -3.2], [5.4, -2.8], [0, 6.2], [-4.8, 4.6], [5.2, 3.9], [-9.2, -0.4], [0, -9.2], [9.4, -0.4], [-3.8, 9.8]]) {
+    for (let t = 0.4; t <= 1; t += 0.12) keepClear.push({ x: x * t, z: z * t, r: 0.75 });
+  }
+  for (const [x, z] of PLACE_SLOTS) keepClear.push({ x, z, r: 2.4 });
+  buildLandscape(scene, root, keepClear, look.winter, look.mobile);
+  const snowMat = look.winter ? makePbr(scene, "snowMat", new Color3(0.86, 0.91, 0.97), 0.9, 0) : null;
 
   // Cobblestone walkways connecting plaza to all landmarks
   addCobblePath(scene, root, cobbleMat, new Vector3(0, 0, 0), new Vector3(-5.2, 0, -3.2), 7);
@@ -581,7 +698,8 @@ export function buildPreviewTown(
   cabinRoof.rotation.y = Math.PI / 2;
   cabinRoof.position = new Vector3(0, 3.65, -0.1);
   cabinRoof.scaling = new Vector3(0.76, 1, 1);
-  cabinRoof.material = terracottaMat;
+  cabinRoof.material = workshopRoofMat;
+  cabinRoof.convertToFlatShadedMesh();
   shadows.addShadowCaster(cabinRoof);
   cabinRoof.parent = workshopRoot;
 
@@ -621,6 +739,11 @@ export function buildPreviewTown(
   cabinWindow.position = new Vector3(0.9, 1.65, 1.73);
   cabinWindow.material = warmLanternMat;
   cabinWindow.parent = workshopRoot;
+
+  addWindow(scene, workshopRoot, "cabinBackA", new Vector3(-1, 1.6, -1.93), Math.PI, 0.85, 0.85, warmLanternMat, woodMat);
+  addWindow(scene, workshopRoot, "cabinBackB", new Vector3(1, 1.6, -1.93), Math.PI, 0.85, 0.85, warmLanternMat, woodMat);
+  addWindow(scene, workshopRoot, "cabinSideA", new Vector3(-2.18, 1.6, -0.1), -Math.PI / 2, 1.1, 0.85, warmLanternMat, woodMat);
+  addWindow(scene, workshopRoot, "cabinSideB", new Vector3(2.18, 1.6, -0.1), Math.PI / 2, 1.1, 0.85, warmLanternMat, woodMat);
 
   // Outdoor coding workstation on the workshop porch
   const deskTop = MeshBuilder.CreateBox(
@@ -747,7 +870,7 @@ export function buildPreviewTown(
 
   const shopLight = new PointLight(
     "shopLight",
-    new Vector3(6.9, 2.5, -4.1),
+    new Vector3(7.7, 2.3, -5),
     scene
   );
   shopLight.diffuse = new Color3(0.55, 0.96, 0.88);
@@ -834,11 +957,12 @@ export function buildPreviewTown(
   pondRoot.position = new Vector3(-7.8, 0, 5.8);
   pondRoot.parent = root;
 
-  const waterMat = new StandardMaterial("waterMat", scene);
-  waterMat.diffuseColor = new Color3(0.08, 0.34, 0.56);
-  waterMat.emissiveColor = new Color3(0.04, 0.16, 0.28);
-  waterMat.specularColor = new Color3(0.65, 0.88, 1);
-  waterMat.alpha = 0.92;
+  const waterMat = makePbr(scene, "waterMat", new Color3(0.05, 0.24, 0.36), 0.12, 0, new Color3(0.01, 0.05, 0.08));
+  const bed = MeshBuilder.CreateCylinder("pondBed", { diameter: 6.7, height: 0.06, tessellation: 36 }, scene);
+  bed.position.y = 0.03;
+  bed.material = makePbr(scene, "pondBedMat", new Color3(0.2, 0.19, 0.15), 1, 0);
+  bed.receiveShadows = true;
+  bed.parent = pondRoot;
 
   const waterDisc = MeshBuilder.CreateDisc(
     "waterDisc",
@@ -846,7 +970,8 @@ export function buildPreviewTown(
     scene
   );
   waterDisc.rotation.x = Math.PI / 2;
-  waterDisc.position = new Vector3(0, 0.05, 0);
+  waterDisc.position = new Vector3(0, 0.1, 0);
+  waterDisc.receiveShadows = true;
   waterDisc.material = waterMat;
   waterDisc.parent = pondRoot;
 
@@ -891,11 +1016,13 @@ export function buildPreviewTown(
       { diameter: 0.65, height: 0.03, tessellation: 14 },
       scene
     );
-    pad.position = new Vector3(lx, 0.07, lz);
+    pad.position = new Vector3(lx, 0.12, lz);
     pad.material = lilyMat;
     pad.parent = pondRoot;
   }
 
+  const rippleMat = makePbr(scene, "rippleMat", new Color3(0.6, 0.8, 0.9), 0.2, 0, new Color3(0.08, 0.16, 0.2));
+  rippleMat.alpha = 0.45;
   const pondRipples: Mesh[] = [];
   for (let r = 0; r < 2; r++) {
     const ripple = MeshBuilder.CreateTorus(
@@ -903,8 +1030,8 @@ export function buildPreviewTown(
       { diameter: 1.5, thickness: 0.035, tessellation: 28 },
       scene
     );
-    ripple.position = new Vector3(0, 0.07, 0);
-    ripple.material = cyanScreenMat;
+    ripple.position = new Vector3(0, 0.1, 0);
+    ripple.material = rippleMat;
     ripple.parent = pondRoot;
     pondRipples.push(ripple);
   }
@@ -943,8 +1070,9 @@ export function buildPreviewTown(
     { diameterTop: 2.2, diameterBottom: 3.8, height: 0.85, tessellation: 12 },
     scene
   );
+  museumDome.convertToFlatShadedMesh();
   museumDome.position = new Vector3(0, 3.05, -0.1);
-  museumDome.material = tealCanvasMat;
+  museumDome.material = tealRoofMat;
   shadows.addShadowCaster(museumDome);
   museumDome.parent = museumRoot;
 
@@ -976,6 +1104,9 @@ export function buildPreviewTown(
     canvasArt.material = fx < 0 ? violetGlowMat : warmLanternMat;
     canvasArt.parent = museumRoot;
   }
+
+  for (const x of [-1.05, 1.05]) addWindow(scene, museumRoot, `museumBack${x}`, new Vector3(x, 1.5, -1.68), Math.PI, 0.7, 1.1, warmLanternMat, lightWoodMat);
+  for (const s of [-1, 1]) addWindow(scene, museumRoot, `museumSide${s}`, new Vector3(s * 2.03, 1.5, -0.1), (s * Math.PI) / 2, 0.8, 1.1, warmLanternMat, lightWoodMat);
 
   const museumLight = new PointLight(
     "museumLight",
@@ -1037,6 +1168,18 @@ export function buildPreviewTown(
       );
       cone.position = new Vector3(0, 2.0 + tier * 1.15, 0);
       cone.material = tier === 2 ? pineLightMat : pineMat;
+      cone.convertToFlatShadedMesh();
+      if (snowMat) {
+        const cap = MeshBuilder.CreateCylinder(
+          `treeSnow_${idx}_${tier}`,
+          { diameterTop: 0, diameterBottom: (2.8 - tier * 0.55) * 0.74, height: (2.0 - tier * 0.2) * 0.74, tessellation: 7 },
+          scene
+        );
+        cap.position.y = 2.0 + tier * 1.15 + (2.0 - tier * 0.2) * 0.15;
+        cap.material = snowMat;
+        cap.convertToFlatShadedMesh();
+        cap.parent = tree;
+      }
       shadows.addShadowCaster(cone);
       cone.parent = tree;
     }
@@ -1088,22 +1231,28 @@ export function buildPreviewTown(
   const roseGlowMat = makePbr(scene, "roseGlowMat", new Color3(1.0, 0.55, 0.6), 0.2, 0, new Color3(0.95, 0.35, 0.45));
   const brickMat = makePbr(scene, "brickMat", new Color3(0.52, 0.27, 0.22), 0.86, 0.03);
   const slateMat = makePbr(scene, "slateMat", new Color3(0.2, 0.23, 0.3), 0.7, 0.1);
+  slateMat.albedoTexture = terracottaRoofMat.albedoTexture;
 
   const cafeRoot = addSimpleBuilding(scene, root, shadows, {
     name: "cafe", position: new Vector3(-11.2, 0, -0.6), width: 3.4, depth: 2.8, height: 2.3,
-    wallMat: creamWallMat, roofMat: terracottaMat, trimMat: woodMat, glowMat: warmLanternMat, signMat: roseGlowMat,
+    wallMat: creamWallMat, roofMat: terracottaRoofMat, trimMat: woodMat, glowMat: warmLanternMat, signMat: roseGlowMat, snowMat,
   });
+  const cafeChimney = MeshBuilder.CreateBox("cafeChimney", { width: 0.42, height: 1.5, depth: 0.42 }, scene);
+  cafeChimney.position = new Vector3(-12, 3.3, -1);
+  cafeChimney.material = brickMat;
+  cafeChimney.parent = root;
+  shadows.addShadowCaster(cafeChimney);
   const libraryRoot = addSimpleBuilding(scene, root, shadows, {
     name: "library", position: new Vector3(0, 0, -11), width: 4.4, depth: 3.0, height: 2.9,
-    wallMat: stoneMat, roofMat: slateMat, trimMat: darkIronMat, glowMat: warmLanternMat, signMat: violetGlowMat,
+    wallMat: stoneMat, roofMat: slateMat, trimMat: darkIronMat, glowMat: warmLanternMat, signMat: violetGlowMat, snowMat,
   });
   const stationRoot = addSimpleBuilding(scene, root, shadows, {
     name: "station", position: new Vector3(11.4, 0, -0.6), width: 3.8, depth: 2.6, height: 2.5,
-    wallMat: brickMat, roofMat: slateMat, trimMat: darkIronMat, glowMat: warmLanternMat, signMat: cyanScreenMat,
+    wallMat: brickMat, roofMat: slateMat, trimMat: darkIronMat, glowMat: warmLanternMat, signMat: cyanScreenMat, snowMat,
   });
   const roostRoot = addSimpleBuilding(scene, root, shadows, {
     name: "roost", position: new Vector3(-4.6, 0, 11.6), width: 2.4, depth: 2.2, height: 1.9,
-    wallMat: lightWoodMat, roofMat: tealCanvasMat, trimMat: woodMat, glowMat: warmLanternMat, signMat: warmLanternMat,
+    wallMat: lightWoodMat, roofMat: tealRoofMat, trimMat: woodMat, glowMat: warmLanternMat, signMat: warmLanternMat, snowMat,
   });
 
   // A short stretch of track beside the station for the midnight train
@@ -1202,6 +1351,10 @@ export function buildPreviewTown(
       lookAt: new Vector3(-4.6, 1.0, 11.6),
     },
   };
+
+  // the town itself never moves, so stop recalculating it every frame
+  const moving = new Set<unknown>([shrineCrystal, shrineHalo, plazaCore, ...shopArtifacts, ...pondRipples, ...fireflies.map((f) => f.mesh)]);
+  joinStill(root.getChildMeshes(false).filter((m): m is Mesh => m instanceof Mesh && !moving.has(m)), root, shadows);
 
   return {
     root,

@@ -39,6 +39,7 @@ export class AutonomousAgentPreview {
   private walkClock = 0;
   private celebrateTimer = 0;
   private petPurrTimer = 0;
+  private bubbleScale = 0;
 
   constructor(
     scene: Scene,
@@ -66,9 +67,15 @@ export class AutonomousAgentPreview {
     beakMat.roughness = 0.4;
 
     const eyeMat = new PBRMaterial("agentEyeMat", scene);
-    eyeMat.albedoColor = new Color3(0.08, 0.12, 0.2);
-    eyeMat.emissiveColor = new Color3(0.25, 0.85, 1.0);
-    eyeMat.roughness = 0.15;
+    eyeMat.albedoColor = new Color3(0.015, 0.015, 0.025);
+    eyeMat.roughness = 0.12;
+    const sparkMat = new PBRMaterial("agentSparkMat", scene);
+    sparkMat.albedoColor = Color3.White();
+    sparkMat.emissiveColor = new Color3(0.8, 0.85, 0.9);
+    const wingMat = new PBRMaterial("agentWingMat", scene);
+    wingMat.albedoColor = new Color3(0.66, 0.4, 0.2);
+    wingMat.roughness = 0.75;
+    wingMat.metallic = 0;
 
     const haloMat = new PBRMaterial("agentHaloMat", scene);
     haloMat.albedoColor = new Color3(0.32, 0.9, 1.0);
@@ -129,6 +136,26 @@ export class AutonomousAgentPreview {
       eye.position = new Vector3(side * 0.23, 1.05, 0.46);
       eye.material = eyeMat;
       eye.parent = this.bodyNode;
+
+      const spark = MeshBuilder.CreateSphere(`agentSpark_${side}`, { diameter: 0.045, segments: 6 }, scene);
+      spark.position = new Vector3(side * 0.23 + 0.025, 1.09, 0.53);
+      spark.material = sparkMat;
+      spark.parent = this.bodyNode;
+
+      const wing = MeshBuilder.CreateSphere(`agentWing_${side}`, { diameterX: 0.2, diameterY: 0.62, diameterZ: 0.74, segments: 12 }, scene);
+      wing.position = new Vector3(side * 0.5, 0.74, -0.06);
+      wing.rotation.x = -0.4;
+      wing.rotation.z = side * 0.14;
+      wing.material = wingMat;
+      shadows.addShadowCaster(wing);
+      wing.parent = this.bodyNode;
+
+      const feather = MeshBuilder.CreateCylinder(`agentTail_${side}`, { diameterTop: 0.02, diameterBottom: 0.2, height: 0.42, tessellation: 7 }, scene);
+      feather.position = new Vector3(side * 0.09, 0.82, -0.62);
+      feather.rotation.x = -1.05;
+      feather.rotation.z = side * 0.2;
+      feather.material = wingMat;
+      feather.parent = this.bodyNode;
 
       const foot = MeshBuilder.CreateBox(
         `agentFoot_${side}`,
@@ -252,6 +279,7 @@ export class AutonomousAgentPreview {
     this.bubbleText.horizontalAlignment = Control.HORIZONTAL_ALIGNMENT_CENTER;
     this.bubbleRect.addControl(this.bubbleText);
 
+    if (this.guiTexture.layer) this.guiTexture.layer.applyPostProcess = false; // keep the words crisp
     this.guiTexture.addControl(this.bubbleRect);
     this.bubbleRect.linkWithMesh(this.haloMesh);
     this.bubbleRect.linkOffsetY = -36;
@@ -267,6 +295,23 @@ export class AutonomousAgentPreview {
     this.bubbleText.text = shortThought;
   }
 
+  /** The bubble is drawn in real screen pixels, so grow it on sharp screens. */
+  private sizeBubble(): void {
+    const k = 1 / this.root.getScene().getEngine().getHardwareScalingLevel();
+    if (k === this.bubbleScale) return;
+    this.bubbleScale = k;
+    this.bubbleRect.height = `${30 * k}px`;
+    this.bubbleRect.cornerRadius = 14 * k;
+    this.bubbleRect.thickness = k;
+    this.bubbleRect.linkOffsetY = -36 * k;
+    this.bubbleText.fontSize = 12.5 * k;
+    for (const c of [this.bubbleRect, this.bubbleText]) c.paddingLeft = c.paddingRight = `${10 * k}px`;
+  }
+
+  public get currentPlace(): LandmarkId {
+    return this.targetLocationId;
+  }
+
   public waveBack(): void {
     this.celebrateTimer = 1.1;
   }
@@ -278,6 +323,7 @@ export class AutonomousAgentPreview {
 
   public update(deltaSeconds: number): void {
     this.walkClock += deltaSeconds;
+    this.sizeBubble();
     this.haloMesh.rotation.y += deltaSeconds * 1.8;
     this.petTail.rotation.z = Math.sin(this.walkClock * 5.2) * 0.35;
 
@@ -331,6 +377,14 @@ export class AutonomousAgentPreview {
       } else {
         const moveStep = Math.min(dist, 2.85 * deltaSeconds);
         this.root.position.addInPlace(toTarget.normalize().scale(moveStep));
+        // walk around the monument in the middle of the plaza, not over it
+        const { x, z } = this.root.position;
+        const r = Math.hypot(x, z);
+        if (r < 1.5) {
+          const turn = Math.atan2(z, x) + (moveStep / 1.5) * (x * toTarget.z - z * toTarget.x >= 0 ? 1 : -1);
+          this.root.position.x = Math.cos(turn) * 1.5;
+          this.root.position.z = Math.sin(turn) * 1.5;
+        }
         this.root.position.y +=
           (targetLandmark.standPosition.y - this.root.position.y) *
           Math.min(1, deltaSeconds * 6);
@@ -342,7 +396,10 @@ export class AutonomousAgentPreview {
     }
 
     this.bodyNode.position.y = Math.sin(this.walkClock * 2.5) * 0.04;
-    this.faceNode(this.root, targetLandmark.lookAt, deltaSeconds * 4);
+    // mostly he minds his own business; now and then he looks up at whoever is watching
+    const viewer = this.root.getScene().activeCamera;
+    const lookUp = viewer && this.walkClock % 14 > 9;
+    this.faceNode(this.root, lookUp ? viewer.globalPosition : targetLandmark.lookAt, deltaSeconds * 4);
   }
 
   private faceNode(node: TransformNode, target: Vector3, lerpAlpha: number): void {

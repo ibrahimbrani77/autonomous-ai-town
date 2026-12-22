@@ -1,11 +1,7 @@
 import {
   ArcRotateCamera,
   Color3,
-  Color4,
-  DirectionalLight,
   Engine,
-  GlowLayer,
-  HemisphericLight,
   Mesh,
   MeshBuilder,
   Observer,
@@ -27,50 +23,17 @@ import {
   addCustomPlace,
   buildPreviewTown,
 } from "../world/TownBuilder";
+import { Atmosphere } from "../world/Atmosphere";
 import { CompanionLayer } from "../world/Companions";
 import { PosterWall } from "../world/PosterWall";
+
+const OVERVIEW = { alpha: -Math.PI / 2.95, beta: 0.92, radius: 24 };
 
 interface SplashRing {
   mesh: Mesh;
   mat: PBRMaterial;
   age: number;
 }
-
-interface SkyMoodPreset {
-  name: string;
-  sky: Color3;
-  fill: Color3;
-  fillIntensity: number;
-  moon: Color3;
-  moonIntensity: number;
-}
-
-const SKY_MOODS: SkyMoodPreset[] = [
-  {
-    name: "Night Sky",
-    sky: new Color3(0.032, 0.045, 0.082),
-    fill: new Color3(0.68, 0.8, 1.0),
-    fillIntensity: 0.55,
-    moon: new Color3(0.84, 0.91, 1.0),
-    moonIntensity: 1.25,
-  },
-  {
-    name: "Aurora Dusk",
-    sky: new Color3(0.055, 0.045, 0.115),
-    fill: new Color3(0.55, 0.92, 0.86),
-    fillIntensity: 0.65,
-    moon: new Color3(0.75, 0.88, 1.0),
-    moonIntensity: 1.15,
-  },
-  {
-    name: "Lantern Dawn",
-    sky: new Color3(0.11, 0.075, 0.105),
-    fill: new Color3(1.0, 0.82, 0.68),
-    fillIntensity: 0.72,
-    moon: new Color3(1.0, 0.86, 0.68),
-    moonIntensity: 1.35,
-  },
-];
 
 /**
  * Living 3D town scene synced in real time via SSE with the backend cognitive brain.
@@ -80,22 +43,22 @@ export class AutonomousTownPreviewScene implements GameScene {
   private readonly engine: Engine;
 
   private camera!: ArcRotateCamera;
-  private skyFill!: HemisphericLight;
-  private moonLight!: DirectionalLight;
+  private atmosphere!: Atmosphere;
   private town!: BuiltTown;
   private shadows!: ShadowGenerator;
   private companions!: CompanionLayer;
   private posters!: PosterWall;
   private agent!: AutonomousAgentPreview;
   private overlay!: PreviewOverlay;
-  private glowLayer!: GlowLayer;
   private pointerObserver: Observer<PointerInfo> | null = null;
   private eventSource: EventSource | null = null;
 
   private readonly activeSplashes: SplashRing[] = [];
-  private skyMoodIndex = 0;
   private followAgent = false;
   private cameraTargetGoal = new Vector3(0, 1.0, 0);
+  /** Where the camera is gliding to; null once it arrives or the visitor takes over. */
+  private viewGoal: { alpha: number; beta: number; radius: number } | null = null;
+  private lastPlace = "";
   private elapsed = 0;
 
   constructor(engine: Engine) {
@@ -104,65 +67,44 @@ export class AutonomousTownPreviewScene implements GameScene {
   }
 
   public init(): void {
-    const initialMood = SKY_MOODS[0];
-    this.scene.clearColor = new Color4(
-      initialMood.sky.r,
-      initialMood.sky.g,
-      initialMood.sky.b,
-      1
-    );
-    this.scene.fogMode = Scene.FOGMODE_EXP2;
-    this.scene.fogColor = initialMood.sky.clone();
-    this.scene.fogDensity = 0.011;
-
     const canvas = this.engine.getRenderingCanvas();
 
     this.camera = new ArcRotateCamera(
       "townCamera",
-      -Math.PI / 2.35,
-      Math.PI / 3.05,
-      21,
+      OVERVIEW.alpha,
+      OVERVIEW.beta,
+      OVERVIEW.radius,
       new Vector3(0, 1.0, 0),
       this.scene
     );
     this.camera.lowerRadiusLimit = 7;
-    this.camera.upperRadiusLimit = 34;
+    this.camera.upperRadiusLimit = 30;
+    this.camera.minZ = 0.4;
+    this.camera.maxZ = 420;
     this.camera.lowerBetaLimit = 0.25;
-    this.camera.upperBetaLimit = Math.PI / 2 - 0.08;
+    this.camera.upperBetaLimit = Math.PI / 2 - 0.13;
     this.camera.wheelDeltaPercentage = 0.025;
     this.camera.inertia = 0.86;
     if (canvas) {
       this.camera.attachControl(canvas, true);
     }
 
-    this.glowLayer = new GlowLayer("townGlow", this.scene, {
-      blurKernelSize: 48,
-    });
-    this.glowLayer.intensity = 0.68;
+    const month = new Date().getMonth();
+    const look = {
+      winter: month === 11 || month <= 1,
+      mobile: Math.min(window.innerWidth, window.innerHeight) < 600 || matchMedia("(pointer: coarse)").matches,
+    };
+    // draw at the screen's real sharpness, capped so phones stay smooth
+    this.engine.setHardwareScalingLevel(1 / Math.min(window.devicePixelRatio || 1, look.mobile ? 1.5 : 1.35));
+    this.atmosphere = new Atmosphere(this.scene, this.camera, look.winter, look.mobile);
 
-    this.skyFill = new HemisphericLight(
-      "skyFill",
-      new Vector3(0, 1, 0),
-      this.scene
-    );
-    this.skyFill.intensity = initialMood.fillIntensity;
-    this.skyFill.diffuse = initialMood.fill.clone();
-    this.skyFill.groundColor = new Color3(0.09, 0.11, 0.16);
-
-    this.moonLight = new DirectionalLight(
-      "moonLight",
-      new Vector3(-0.55, -1, -0.45).normalize(),
-      this.scene
-    );
-    this.moonLight.position = new Vector3(16, 28, 14);
-    this.moonLight.diffuse = initialMood.moon.clone();
-    this.moonLight.intensity = initialMood.moonIntensity;
-
-    const shadows = new ShadowGenerator(2048, this.moonLight);
+    const shadows = new ShadowGenerator(look.mobile ? 1024 : 2048, this.atmosphere.sun);
     shadows.usePercentageCloserFiltering = true;
+    shadows.bias = 0.002;
+    shadows.normalBias = 0.02;
 
-    this.createMoonAndStars();
-    this.town = buildPreviewTown(this.scene, shadows);
+    this.town = buildPreviewTown(this.scene, shadows, look);
+    this.atmosphere.adopt(this.town.animatedMeshes.fireflies.map((f) => f.mesh));
     this.shadows = shadows;
     this.companions = new CompanionLayer(this.scene, shadows, this.town.landmarks);
     this.posters = new PosterWall(this.scene, shadows, new Vector3(5.6, 0, 2.2), Math.atan2(-5.6, -2.2) + Math.PI); // posters face the plaza
@@ -251,6 +193,7 @@ export class AutonomousTownPreviewScene implements GameScene {
       },
       onToggleFollow: (follow) => {
         this.followAgent = follow;
+        this.lastPlace = "";
       },
       onFocusLandmark: (landmarkId: LandmarkId) => {
         this.focusLandmark(landmarkId);
@@ -296,6 +239,7 @@ export class AutonomousTownPreviewScene implements GameScene {
   }
 
   private applyServerState(state: WorldState, config?: BrainConfigPublic): void {
+    this.atmosphere.setTownTime(state.town?.time);
     for (const place of state.places || []) addCustomPlace(this.scene, this.town, this.shadows, place);
     this.companions.sync(state.companions || []);
     // one poster per project (its newest version), so the board shows different things
@@ -313,6 +257,7 @@ export class AutonomousTownPreviewScene implements GameScene {
 
   private setupPointerInteractions(canvas: HTMLCanvasElement | null): void {
     this.pointerObserver = this.scene.onPointerObservable.add((info) => {
+      if (info.type === PointerEventTypes.POINTERDOWN || info.type === PointerEventTypes.POINTERWHEEL) this.viewGoal = null;
       if (info.type === PointerEventTypes.POINTERMOVE) {
         const pick = this.scene.pick(this.scene.pointerX, this.scene.pointerY);
         const meta = pick?.hit
@@ -389,18 +334,19 @@ export class AutonomousTownPreviewScene implements GameScene {
     const landmark = this.town.landmarks[landmarkId];
     this.cameraTargetGoal.copyFrom(landmark.lookAt);
     this.cameraTargetGoal.y = 1.1;
+    this.viewFromPlaza(landmarkId, landmark.lookAt);
+  }
+
+  /** Look at a place from its open, plaza side, never from behind a wall. */
+  private viewFromPlaza(id: LandmarkId, at: Vector3): void {
+    this.viewGoal =
+      id === "plaza"
+        ? { ...OVERVIEW }
+        : { alpha: Math.atan2(-at.z, -at.x) + 0.45, beta: 1.16, radius: 9.5 };
   }
 
   private cycleSkyMood(): string {
-    this.skyMoodIndex = (this.skyMoodIndex + 1) % SKY_MOODS.length;
-    const mood = SKY_MOODS[this.skyMoodIndex];
-    this.scene.clearColor = new Color4(mood.sky.r, mood.sky.g, mood.sky.b, 1);
-    this.scene.fogColor = mood.sky.clone();
-    this.skyFill.diffuse = mood.fill.clone();
-    this.skyFill.intensity = mood.fillIntensity;
-    this.moonLight.diffuse = mood.moon.clone();
-    this.moonLight.intensity = mood.moonIntensity;
-    return mood.name;
+    return this.atmosphere.nextMood();
   }
 
   private spawnPondSplash(worldPoint: Vector3): void {
@@ -414,49 +360,15 @@ export class AutonomousTownPreviewScene implements GameScene {
       { diameter: 0.45, thickness: 0.045, tessellation: 24 },
       this.scene
     );
-    ring.position = new Vector3(worldPoint.x, 0.085, worldPoint.z);
+    ring.position = new Vector3(worldPoint.x, 0.12, worldPoint.z);
     ring.material = mat;
 
     this.activeSplashes.push({ mesh: ring, mat, age: 0 });
   }
 
-  private createMoonAndStars(): void {
-    const moonMat = new PBRMaterial("moonMat", this.scene);
-    moonMat.albedoColor = new Color3(0.96, 0.94, 0.86);
-    moonMat.emissiveColor = new Color3(0.85, 0.82, 0.68);
-    moonMat.roughness = 0.4;
-
-    const moon = MeshBuilder.CreateSphere(
-      "moon",
-      { diameter: 3.4, segments: 18 },
-      this.scene
-    );
-    moon.position = new Vector3(-22, 22, -26);
-    moon.material = moonMat;
-
-    const starMat = new PBRMaterial("starMat", this.scene);
-    starMat.albedoColor = new Color3(0.9, 0.96, 1);
-    starMat.emissiveColor = new Color3(0.75, 0.88, 1);
-
-    for (let i = 0; i < 65; i++) {
-      const angle = (i * 137.5 * Math.PI) / 180;
-      const dist = 28 + (i % 9) * 2.4;
-      const star = MeshBuilder.CreateSphere(
-        `star_${i}`,
-        { diameter: 0.12 + (i % 3) * 0.06, segments: 6 },
-        this.scene
-      );
-      star.position = new Vector3(
-        Math.cos(angle) * dist,
-        12 + (i % 11) * 1.5,
-        Math.sin(angle) * dist
-      );
-      star.material = starMat;
-    }
-  }
-
   public update(deltaSeconds: number): void {
     this.elapsed += deltaSeconds;
+    this.atmosphere.update(deltaSeconds);
     this.agent.update(deltaSeconds);
     this.companions.update(deltaSeconds);
 
@@ -514,11 +426,25 @@ export class AutonomousTownPreviewScene implements GameScene {
     });
 
     if (this.followAgent) {
+      const place = this.agent.currentPlace;
+      if (place !== this.lastPlace) {
+        this.lastPlace = place;
+        this.viewFromPlaza(place === "plaza" ? "" : place, this.town.landmarks[place].lookAt);
+      }
       this.cameraTargetGoal.set(
         this.agent.root.position.x,
         1.0,
         this.agent.root.position.z
       );
+    }
+
+    if (this.viewGoal) {
+      const k = Math.min(1, deltaSeconds * 2.6);
+      const turn = Math.atan2(Math.sin(this.viewGoal.alpha - this.camera.alpha), Math.cos(this.viewGoal.alpha - this.camera.alpha));
+      this.camera.alpha += turn * k;
+      this.camera.beta += (this.viewGoal.beta - this.camera.beta) * k;
+      this.camera.radius += (this.viewGoal.radius - this.camera.radius) * k;
+      if (Math.abs(turn) < 0.01 && Math.abs(this.viewGoal.radius - this.camera.radius) < 0.05) this.viewGoal = null;
     }
 
     Vector3.LerpToRef(
@@ -537,7 +463,7 @@ export class AutonomousTownPreviewScene implements GameScene {
       this.pointerObserver = null;
     }
     this.agent.dispose();
-    this.glowLayer.dispose();
+    this.atmosphere.dispose();
     this.overlay.dispose();
     this.scene.dispose();
   }
